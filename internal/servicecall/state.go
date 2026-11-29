@@ -53,9 +53,9 @@ type stateAdmission struct {
 // post-commit recheck. Resolve must still supply the authenticated live recipient
 // transport; its TLS/grant/session freshness is enforced by that transport's
 // lifecycle. This does not implement registration admission or the launcher.
-// Mixed custom Authenticate/Authorize/Revalidate callbacks are rejected.
+// Mixed custom Authenticate/Authorize/Revalidate/RenewSecurity callbacks are rejected.
 func BindStateAdmission(config Config, state StateConfig) (Config, error) {
-	if state.Store == nil || state.Keys == nil || len(state.Callers) == 0 || len(state.Callers) > 256 || config.Authenticate != nil || config.Authorize != nil || config.Revalidate != nil || config.Resolve == nil {
+	if state.Store == nil || state.Keys == nil || len(state.Callers) == 0 || len(state.Callers) > 256 || config.Authenticate != nil || config.Authorize != nil || config.Revalidate != nil || config.RenewSecurity != nil || config.Resolve == nil {
 		return Config{}, ErrConfig
 	}
 	admission := &stateAdmission{config: state, callers: make(map[string]*callerBucket, len(state.Callers))}
@@ -71,6 +71,9 @@ func BindStateAdmission(config Config, state StateConfig) (Config, error) {
 	config.Authenticate = admission.authenticate
 	config.Authorize = admission.authorize
 	config.Revalidate = admission.revalidate
+	if config.Renewal != nil {
+		config.RenewSecurity = admission.renew
+	}
 	config.Resolve = func(ctx context.Context, route registry.Decision) (Recipient, error) {
 		recipient, err := resolve(ctx, route)
 		if err != nil {
@@ -222,26 +225,51 @@ func (a *stateAdmission) recipientKey(ctx context.Context, route registry.Decisi
 	return accepted, nil
 }
 
-func (a *stateAdmission) revalidate(ctx context.Context, call Call, original delivery.Key, route registry.Decision, recipient Recipient) error {
+func (a *stateAdmission) current(ctx context.Context, call Call, original delivery.Key, route registry.Decision, recipient Recipient) (time.Time, error) {
 	until, err := a.authorize(ctx, call)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	_, current, err := a.credentials(ctx, call.Peer, call.GrantID, original.ID)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if current.Key.ID != original.ID || subtle.ConstantTimeCompare(current.Key.Secret, original.Secret) != 1 {
-		return delivery.ErrDelivery
+		return time.Time{}, delivery.ErrDelivery
 	}
 	accepted, err := a.recipientKey(ctx, route, recipient)
 	if err != nil {
+		return time.Time{}, err
+	}
+	until = earliest(until, current.NotAfter, accepted.NotAfter, call.Peer.Certificate.NotAfter)
+	if !recipient.ValidUntil.IsZero() {
+		until = earliest(until, recipient.ValidUntil)
+	}
+	if ctx.Err() != nil {
+		return time.Time{}, ctx.Err()
+	}
+	if !time.Now().Before(until) {
+		return time.Time{}, controlstate.ErrUnavailable
+	}
+	return until, nil
+}
+
+func (a *stateAdmission) revalidate(ctx context.Context, call Call, original delivery.Key, route registry.Decision, recipient Recipient) error {
+	until, err := a.current(ctx, call, original, route, recipient)
+	if err != nil {
 		return err
 	}
-	if deadline, ok := ctx.Deadline(); !ok || deadline.After(earliest(until, current.NotAfter, accepted.NotAfter)) {
+	if deadline, ok := ctx.Deadline(); !ok || deadline.After(until) {
 		return controlstate.ErrUnavailable
 	}
 	return ctx.Err()
+}
+
+// renew checks the original authorized identity and accepted key material, not
+// the handshake signature's age. It does not select or dispatch another route,
+// charge a caller token, reserve a nonce or rewrite the established binding.
+func (a *stateAdmission) renew(ctx context.Context, call Call, original delivery.Key, route registry.Decision, recipient Recipient) (time.Time, error) {
+	return a.current(ctx, call, original, route, recipient)
 }
 
 func earliest(values ...time.Time) time.Time {

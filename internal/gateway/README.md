@@ -138,3 +138,11 @@ exchanges. `deployment.BindRequestResources` связывает required YAML ta
 с explicit MaxRequests transport reservation. Pool не снимает прежний runtime cap
 перед readiness и удерживает отдельный slot до actual body cleanup, даже если handler
 уже вернулся. См. [границы request budget](../servicecall/request-budgets.md).
+
+`Service.Renewal` явно резервирует bounded pool для renewable signed exchanges.
+Runtime сам связывает exact durable grant/key/policy/user rechecks с актуальными
+replay/KeyHealth/additional-security dependencies, без reselect/nonce/retry.
+Renewal не продлевает certificate/JWT/recipient/HTTP hard deadlines; native expiry
+не ждёт зависший callback, а runtime удерживает stores до его завершения.
+Это gateway-side boundary; independent SDK incoming lease пока остаётся ≤5s.
+См. [security renewal и ограничения](../servicecall/security-renewal.md).

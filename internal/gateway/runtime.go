@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/solodyagin/outgate-sdk/delivery"
 	"github.com/solodyagin/outgate-sdk/httpsig"
 	"github.com/solodyagin/outgate/internal/peeridentity"
 	"github.com/solodyagin/outgate/internal/registry"
@@ -88,7 +89,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	if config.MaxRequests < 1 || config.MaxRequests > 1000000 || config.KeyHealth == nil ||
 		config.Connections.MaxConnections < 1 || config.Connections.ConnectionsPerIP < 1 || config.Connections.ConnectionsPerIP > config.Connections.MaxConnections ||
 		len(s.Certificate.Certificate) != 0 || s.Certificate.PrivateKey != nil || s.ClientRoots != nil || s.TrustDomain != "" ||
-		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || config.State.Store != nil {
+		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || s.RenewSecurity != nil || config.State.Store != nil {
 		return nil, servicecall.ErrConfig
 	}
 	active, err := activeRecipientKeys(config)
@@ -135,6 +136,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	if err != nil {
 		return fail(err)
 	}
+	s = withRenewalHealth(s, config.Tunnel.AdditionalSecurity)
 	server, err := servicecall.NewServer(s)
 	if err != nil {
 		return fail(err)
@@ -142,6 +144,31 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	server.TLSConfig.MaxVersion = server.TLSConfig.MinVersion
 	server.TLSConfig.SessionTicketsDisabled = true
 	return newRuntime(tunnel, server, config.Connections, config.MaxRequests), nil
+}
+
+func withRenewalHealth(config servicecall.Config, security func(context.Context) (time.Time, error)) servicecall.Config {
+	if config.Renewal == nil {
+		return config
+	}
+	renew, replay := config.RenewSecurity, config.Replay
+	config.RenewSecurity = func(ctx context.Context, call servicecall.Call, key delivery.Key, route registry.Decision, recipient servicecall.Recipient) (time.Time, error) {
+		if err := replay.Ready(ctx); err != nil {
+			return time.Time{}, err
+		}
+		until, err := renew(ctx, call, key, route, recipient)
+		if err != nil {
+			return time.Time{}, err
+		}
+		freshUntil, err := fresh(ctx, security)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if freshUntil.Before(until) {
+			until = freshUntil
+		}
+		return until, nil
+	}
+	return config
 }
 
 func fresh(ctx context.Context, source func(context.Context) (time.Time, error)) (time.Time, error) {

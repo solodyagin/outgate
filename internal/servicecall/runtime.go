@@ -27,6 +27,7 @@ type ConnectionLimits struct {
 // It does not supply grant/policy/revocation sources or initialize missing state.
 // Call Shutdown even when Serve returns an error.
 type SQLiteRuntime struct {
+	handlers  *handlerOwners
 	server    *http.Server
 	store     io.Closer
 	limits    ConnectionLimits
@@ -43,7 +44,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config, storage replay.SQLite
 	if err != nil {
 		return nil, err
 	}
-	return &SQLiteRuntime{server: server, store: store, limits: limits}, nil
+	return &SQLiteRuntime{server: server, store: store, limits: limits, handlers: server.Handler.(*ingressHandler).owners}, nil
 }
 
 // Serve takes ownership of a plain TCP listener on its first invocation. Only
@@ -65,7 +66,7 @@ func (r *SQLiteRuntime) Serve(listener net.Listener) error {
 // SQLite. If ctx expires, the store remains open and Shutdown may be retried;
 // closing durable state underneath a still-running handler is never safe.
 func (r *SQLiteRuntime) Shutdown(ctx context.Context) error {
-	if err := r.server.Shutdown(ctx); err != nil {
+	if err := shutdownServer(ctx, r.server, r.handlers); err != nil {
 		return err
 	}
 	r.closeOnce.Do(func() { r.closeErr = r.store.Close() })
@@ -154,4 +155,32 @@ func validConnectionLimits(l ConnectionLimits) bool {
 		return l.ConnectionBytes == 0
 	}
 	return l.ConnectionBytes <= 1<<30 && l.Shared.CanFit(l.ConnectionBytes)
+}
+
+// ShutdownServer closes admission and waits for all renewal handlers/checkers,
+// including HTTP/2 streams reset before their handlers returned. Use it instead
+// of Server.Shutdown before closing borrowed stores from OpenSQLiteServer.
+// Preserve the prepared Handler (or ComposeRuntimeHandler) and ConnContext.
+func ShutdownServer(ctx context.Context, server *http.Server) error {
+	if server == nil {
+		return ErrConfig
+	}
+	ingress, ok := server.Handler.(*ingressHandler)
+	if !ok {
+		return ErrConfig
+	}
+	return shutdownServer(ctx, server, ingress.owners)
+}
+
+func shutdownServer(ctx context.Context, server *http.Server, owners *handlerOwners) error {
+	if owners != nil {
+		owners.close()
+	}
+	if err := server.Shutdown(ctx); err != nil {
+		return err
+	}
+	if owners != nil {
+		return owners.wait(ctx)
+	}
+	return nil
 }

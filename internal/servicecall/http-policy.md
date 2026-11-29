@@ -18,10 +18,11 @@ explicit aggregate owner; separate buckets are not a shared process-wide limit.
 `Config.HTTP` supplies response-header timeout, blocking-body-operation idle
 budget and optional overall request timeout. Zero header/idle API fields select 60s;
 zero overall disables only the HTTP overall budget. Negative durations fail config.
-The existing signed exchange security lease remains at most 5s, further shortened
-by certificates/grants/accepted keys/user/recipient state and parent context. HTTP
-budgets can shorten these limits and never renew or extend them. Long SSE/WS
-security renewal remains separate work.
+Without explicit [security renewal](security-renewal.md), the signed exchange
+security lease remains at most 5s, further shortened by certificates/grants/accepted
+keys/user/recipient state and parent context. HTTP budgets can shorten these limits
+and never renew them. Gateway-side renewal is explicit and bounded; the pinned SDK
+recipient retains its independent five-second incoming-handler boundary.
 
 Overall timing starts before shared readiness/authentication. Callback cancellation
 remains cooperative; no helper goroutine abandons a callback, pumps a body or frees

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
@@ -60,7 +61,13 @@ type Config struct {
 	// Nil leaves this boundary unconfigured; connection and runtime caps still apply.
 	Requests *resourcebudget.RequestBudget
 	// Streams optionally shares SSE total/verified issuer+sid reservations.
-	Streams            *resourcebudget.StreamBudget
+	Streams *resourcebudget.StreamBudget
+	// Renewal explicitly enables renewable security for dispatched exchanges.
+	// RenewSecurity must recheck the SAME call, accepted key bytes and recipient;
+	// it may not authenticate/rate-charge again, select a route or reserve replay.
+	// The returned fresh deadline must be future and at most five seconds away.
+	Renewal            *SecurityRenewal
+	RenewSecurity      func(context.Context, Call, delivery.Key, registry.Decision, Recipient) (time.Time, error)
 	HTTP               HTTPPolicy
 	GlobalRate         GlobalRate
 	Certificate        tls.Certificate
@@ -77,7 +84,8 @@ type Config struct {
 	// revocation and accepted key lookup. GrantID and KeyID are peer hints.
 	Authenticate func(context.Context, Peer, string, string) (delivery.Key, error)
 	// Authorize checks current control/revocation and path/method/delegation
-	// policy. The deadline applies to the whole exchange.
+	// policy. The deadline applies to the whole exchange unless explicit renewal
+	// replaces its soft freshness bound after durable admission.
 	Authorize func(context.Context, Call) (time.Time, error)
 	// Resolve selects a live transport and a distinct recipient signing key
 	// from trusted state, including the selected recipient's revocation state.
@@ -90,6 +98,8 @@ type Config struct {
 	RewriteResponse func(registry.Decision, *http.Response) error
 }
 
+type ingressConnectionKey struct{}
+
 type handler struct {
 	config      Config
 	verifier    *delivery.Verifier
@@ -99,6 +109,8 @@ type handler struct {
 
 // NewServer prepares the dedicated mTLS listener. The runtime owns listener
 // startup, shutdown, connection quotas, security state and replay lifecycle.
+// Preserve Handler/ConnContext and use ShutdownServer before closing borrowed
+// stores when renewal is enabled.
 func NewServer(config Config) (*http.Server, error) {
 	policy, err := config.HTTP.normalized()
 	if err != nil {
@@ -108,6 +120,9 @@ func NewServer(config Config) (*http.Server, error) {
 		return nil, ErrConfig
 	}
 	if config.Streams != nil && config.Streams.Limits().Total == 0 {
+		return nil, ErrConfig
+	}
+	if (config.Renewal == nil) != (config.RenewSecurity == nil) || config.Renewal != nil && config.Renewal.options.MaxActive == 0 {
 		return nil, ErrConfig
 	}
 	config.HTTP = policy
@@ -150,13 +165,22 @@ func NewServer(config Config) (*http.Server, error) {
 	if err != nil {
 		return nil, ErrConfig
 	}
+	var owners *handlerOwners
+	var connContext func(context.Context, net.Conn) context.Context
+	if config.Renewal != nil {
+		owners = newHandlerOwners()
+		connContext = func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, ingressConnectionKey{}, conn)
+		}
+	}
 	return &http.Server{
+		ConnContext: connContext,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
 			ClientCAs: config.ClientRoots.Clone(), Certificates: []tls.Certificate{config.Certificate}},
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    32768,
-		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities}, bucket: bucket, policy: policy},
+		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities}, bucket: bucket, policy: policy, owners: owners},
 	}, nil
 }
 
@@ -245,7 +269,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var owner *requestOwner
-	if h.config.Requests != nil || h.config.Streams != nil {
+	if h.config.Requests != nil || h.config.Streams != nil || h.config.Renewal != nil {
 		owner = &requestOwner{refs: 1}
 		defer owner.release()
 	}
@@ -264,6 +288,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		owner.lease = lease
+	}
+	if h.config.Renewal != nil {
+		slot, err := h.config.Renewal.acquire()
+		if err != nil {
+			w.Header().Set("Retry-After", "1")
+			if req.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+			rejectRequest(w, req, http.StatusTooManyRequests)
+			return
+		}
+		owner.renewal = slot
 	}
 	recipient, err := h.config.Resolve(ctx, route)
 	if err != nil {
@@ -326,7 +362,23 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		rejectRequest(w, req, statusFor(err))
 		return
 	}
-	exchange, cancelExchange := context.WithCancelCause(ctx)
+	exchangeBase := ctx
+	ioDeadline := deadline
+	if h.config.Renewal != nil {
+		// Admission/replay/signatures retain the original short deadline. Only
+		// the dispatched exchange gets an explicitly renewed authorization.
+		ioDeadline = peer.Certificate.NotAfter
+		if !recipient.ValidUntil.IsZero() {
+			ioDeadline = earliest(ioDeadline, recipient.ValidUntil)
+		}
+		if hasUser {
+			ioDeadline = earliest(ioDeadline, identity.ExpiresAt)
+		}
+		var end context.CancelFunc
+		exchangeBase, end = context.WithDeadline(req.Context(), ioDeadline)
+		defer end()
+	}
+	exchange, cancelExchange := context.WithCancelCause(exchangeBase)
 	defer cancelExchange(nil)
 	controller := http.NewResponseController(w)
 	ioState := &exchangeIO{controller: controller, cancel: cancelExchange}
@@ -335,12 +387,32 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	stopWake := context.AfterFunc(exchange, func() {
 		defer close(wakeDone)
 		ioState.abort()
+		ioState.mu.Lock()
+		headersSent := ioState.headersSent
+		ioState.mu.Unlock()
+		if h.config.Renewal != nil && (headersSent || errors.Is(context.Cause(exchange), errSecurityLease)) {
+			// A checker may ignore cancellation. Interrupt native I/O before
+			// waiting for it, while keeping runtime/store ownership alive.
+			if req.ProtoMajor == 1 {
+				if conn, ok := req.Context().Value(ingressConnectionKey{}).(net.Conn); ok {
+					_ = conn.Close()
+				}
+			} else {
+				_ = controller.SetWriteDeadline(time.Now())
+			}
+		}
 	})
 	defer func() {
 		if !stopWake() {
 			<-wakeDone
 		}
 	}()
+	if h.config.Renewal != nil {
+		security := startExchangeSecurity(exchange, deadline, h.config.Renewal.options, abort, func(check context.Context) (time.Time, error) {
+			return h.config.RenewSecurity(check, call, key, route, recipient)
+		})
+		defer security.Stop()
+	}
 	var streamUser resourcebudget.UserSession
 	if hasUser {
 		streamUser = resourcebudget.UserSession{Issuer: identity.Issuer, SID: identity.SessionID}
@@ -354,7 +426,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			if wrapped, ok := w.(*deadlineWriter); ok {
 				w = wrapped.ResponseWriter
 			}
-			_ = controller.SetWriteDeadline(deadline)
+			_ = controller.SetWriteDeadline(ioDeadline)
 			if errors.Is(err, errStreamFull) {
 				w.Header().Set("Retry-After", "1")
 				if req.ProtoMajor == 1 {
@@ -393,8 +465,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return nil
 	}
 	response := http.NewResponseController(w)
-	_ = response.SetReadDeadline(deadline)
-	_ = response.SetWriteDeadline(deadline)
+	_ = response.SetReadDeadline(ioDeadline)
+	_ = response.SetWriteDeadline(ioDeadline)
 	proxy.ServeHTTP(&deadlineWriter{ResponseWriter: w, ctx: exchange, idle: h.config.HTTP.BodyIdleTimeout, cancel: abort, ioState: ioState}, req.WithContext(exchange))
 }
 

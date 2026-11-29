@@ -22,7 +22,7 @@ Caller admission сверяет реальный TLS SPKI и certificate serial 
 
 После durable replay commit listener заново проверяет тот же caller/grant/key, policy/user state, выбранный recipient service/key и deadline. Изменённые key bytes при прежнем ID отклоняются; другой transport или повторная отправка не выбираются. `Recipient.ValidUntil` дополнительно ограничивает exchange сроком получателя/его accepted key. Срок запроса — минимум 5s ingress lease, caller certificate/grant/key, recipient key/explicit ValidUntil и user lease/JWT, дополнительно ограниченные HTTP deadlines. Положительная ревизия, изменившаяся из-за постороннего control mutation, сама по себе не блокирует вызов: выполняются актуальные проверки разрешения.
 
-Это подключение signed HTTPS ingress, а не admission QUIC registration. Resolve по-прежнему обязан поставить transport, уже связанный с проверенными recipient TLS/grant/session и их lifecycle deadline; binding дополнительно сверяет текущий recipient HMAC key/service revocations. Durable route publication/resync, registration generation high-water и one-live-session, explicit runtime revocation fanout, renewal lease, полноценный keyring/config loader и launcher ещё не реализованы. Действующие exchanges ограничены коротким security deadline; продление долгих SSE/WS не добавлено.
+Это подключение signed HTTPS ingress, а не admission QUIC registration. Resolve по-прежнему обязан поставить transport, уже связанный с проверенными recipient TLS/grant/session и их lifecycle deadline; binding дополнительно сверяет текущий recipient HMAC key/service revocations. Durable route publication/resync, registration generation high-water и one-live-session, explicit runtime revocation fanout, полноценный keyring/config loader и launcher ещё не реализованы. Без явного Config.Renewal exchanges ограничены коротким security deadline; gateway-side renewal описан ниже, SDK recipient renewal и сквозные долгие SSE/WS ещё не завершены.
 
 Тесты используют реальные mTLS и SQLite control state с управляемым replay store, включая изменение durable revocation/policy в момент replay commit. Они проверяют запрет dispatch без reselect/повтора, signed recipient verification, raw percent URI без повторного decode, rate limit до чтения закрытой DB/keys, lease deadlines и отсутствие user fallback. Recovery barrier настоящего SQLite replay проверяется отдельными существующими тестами. Полная production acceptance обоих SQLite stores после recovery barrier и native Windows остаётся отдельной проверкой.
 
@@ -43,3 +43,10 @@ handler и body Read/Close, включая асинхронный upload Close �
 Admission выполняется по окончательному Content-Type до отправки response headers,
 после dispatch; переполнение даёт 429 без retry. Слот удерживается до фактической
 очистки exchange. См. [SSE quotas и ограничения](stream-budgets.md).
+
+`Config.Renewal` явно включает bounded gateway-side security renewal после durable
+admission. `BindStateAdmission` переустанавливает authority по тем же grant/key bytes,
+policy и user state без повторного dispatch/nonce; shared gateway добавляет актуальные
+replay/KeyHealth checks. При использовании низкоуровневого `OpenSQLiteServer` сначала
+вызовите `ShutdownServer`, затем закрывайте заимствованные stores: reset HTTP/2 stream
+не доказывает завершение handler/checker. См. [renewal, native expiry и ownership](security-renewal.md).

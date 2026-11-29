@@ -45,9 +45,10 @@ Sharing requires passing the same pointer to all participants, not constructing
 separate pools with the same limits.
 
 This boundary covers signed SSE. WebSocket/Hijacker, external browser ingress,
-BindUserSession/revocation endpoints, renewable stream authorization and FD
-accounting remain unfinished. The existing signed security lease of at most five
-seconds is unchanged: these quotas do not enable long-lived authorized streams.
+BindUserSession/revocation endpoints, SDK recipient renewal and FD accounting remain
+unfinished. With no explicit [gateway-side renewal](security-renewal.md), the signed
+security lease remains at most five seconds. The pinned SDK recipient still has its
+independent five-second boundary; these quotas do not enable end-to-end long-lived streams.
 The schema's global SSE/WS capacity is not yet enforced across every future
 listener or transport. No process RSS, load/fairness or production acceptance is
 claimed.

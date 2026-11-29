@@ -85,9 +85,17 @@ type ingressHandler struct {
 	next   http.Handler
 	bucket *requestBucket
 	policy HTTPPolicy
+	owners *handlerOwners
 }
 
 func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.owners != nil {
+		if !h.owners.begin() {
+			reject(w, http.StatusServiceUnavailable)
+			return
+		}
+		defer h.owners.end()
+	}
 	if !h.bucket.take(time.Now()) {
 		reject(w, http.StatusTooManyRequests)
 		return
@@ -114,7 +122,7 @@ func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Arbitrary handlers (including lifecycle-test handlers) are wrapped normally.
 func ComposeRuntimeHandler(h http.Handler, wrap func(http.Handler) http.Handler) http.Handler {
 	if ingress, ok := h.(*ingressHandler); ok {
-		return &ingressHandler{next: wrap(ingress.next), bucket: ingress.bucket, policy: ingress.policy}
+		return &ingressHandler{next: wrap(ingress.next), bucket: ingress.bucket, policy: ingress.policy, owners: ingress.owners}
 	}
 	return wrap(h)
 }
@@ -291,6 +299,7 @@ type exchangeIO struct {
 	mu                sync.Mutex
 	controller        *http.ResponseController
 	canceled, writing bool
+	headersSent       bool
 	failure           error
 	cancel            context.CancelCauseFunc
 }
@@ -308,6 +317,8 @@ func (s *exchangeIO) status(ctx context.Context, fallback int) int {
 	reason := s.failure
 	s.mu.Unlock()
 	switch reason {
+	case errSecurityLease:
+		return http.StatusServiceUnavailable
 	case errRequestTooLarge:
 		return http.StatusRequestEntityTooLarge
 	case errResponseTooLarge:
@@ -366,6 +377,15 @@ type deadlineWriter struct {
 }
 
 func (w *deadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *deadlineWriter) WriteHeader(status int) {
+	if status >= 200 {
+		w.ioState.mu.Lock()
+		w.ioState.headersSent = true
+		w.ioState.mu.Unlock()
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func (w *deadlineWriter) Write(p []byte) (int, error) {
 	if !w.ioState.armWrite(w.ctx, w.idle) {
 		return 0, context.Cause(w.ctx)
