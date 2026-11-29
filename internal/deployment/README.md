@@ -99,4 +99,7 @@ leases. See [HTTP policy behavior](../servicecall/http-policy.md).
 `BindRequestResources` maps the required target concurrency and explicit transport
 `MaxRequests` reservation into an owned-request pool, retained through handler and
 body cleanup. It runs after transport binding; see [request budget semantics](../servicecall/request-budgets.md).
-WebSocket/user-session/stream/FD limits and full launch-profile inventory remain deferred.
+`BindStreamResources` maps `streams`/`streams_per_session` (schema defaults 1000/10)
+into one signed SSE pool, after response classification and through actual cleanup.
+See [SSE budget scope](../servicecall/stream-budgets.md). WebSocket, browser-session,
+renewable stream authorization, FD limits and full launch-profile inventory remain deferred.

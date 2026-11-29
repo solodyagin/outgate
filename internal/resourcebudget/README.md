@@ -57,3 +57,8 @@ retain their existing contracts.
 independent of connection charges; sharing requires the same pool pointer.
 See [signed request admission, cleanup ownership and mapping](../servicecall/request-budgets.md).
 It does not turn a connection reservation into request buffers or account for OS FDs.
+
+`StreamBudget` separately reserves open application streams with total and verified
+issuer+sid ceilings. Background streams consume only total capacity; bounded session
+entries exist only for accepted owners. It creates no workers or expiry timers.
+See [signed SSE admission and lifecycle](../servicecall/stream-budgets.md).

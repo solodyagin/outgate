@@ -65,6 +65,8 @@ func TestSecurityBindingOpensRealSharedRuntime(t *testing.T) {
 	check(err)
 	base, err = BindRequestResources(doc, base)
 	check(err)
+	base, err = BindStreamResources(doc, base)
+	check(err)
 	base, err = BindHTTPPolicy(doc, base)
 	check(err)
 	base, err = BindSharedResources(doc, base, 65536)

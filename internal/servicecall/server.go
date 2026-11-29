@@ -58,7 +58,9 @@ type Replay interface {
 type Config struct {
 	// Requests optionally shares owned-exchange total/per-target reservations.
 	// Nil leaves this boundary unconfigured; connection and runtime caps still apply.
-	Requests           *resourcebudget.RequestBudget
+	Requests *resourcebudget.RequestBudget
+	// Streams optionally shares SSE total/verified issuer+sid reservations.
+	Streams            *resourcebudget.StreamBudget
 	HTTP               HTTPPolicy
 	GlobalRate         GlobalRate
 	Certificate        tls.Certificate
@@ -103,6 +105,9 @@ func NewServer(config Config) (*http.Server, error) {
 		return nil, err
 	}
 	if config.Requests != nil && config.Requests.Limits().Total == 0 {
+		return nil, ErrConfig
+	}
+	if config.Streams != nil && config.Streams.Limits().Total == 0 {
 		return nil, ErrConfig
 	}
 	config.HTTP = policy
@@ -240,6 +245,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var owner *requestOwner
+	if h.config.Requests != nil || h.config.Streams != nil {
+		owner = &requestOwner{refs: 1}
+		defer owner.release()
+	}
 	if h.config.Requests != nil {
 		lease, err := h.config.Requests.Acquire(route.ServiceID)
 		if err != nil {
@@ -254,8 +263,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			return
 		}
-		owner = &requestOwner{refs: 1, lease: lease}
-		defer owner.release()
+		owner.lease = lease
 	}
 	recipient, err := h.config.Resolve(ctx, route)
 	if err != nil {
@@ -333,26 +341,56 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			<-wakeDone
 		}
 	}()
+	var streamUser resourcebudget.UserSession
+	if hasUser {
+		streamUser = resourcebudget.UserSession{Issuer: identity.Issuer, SID: identity.SessionID}
+	}
 	proxy := httputil.ReverseProxy{
 		Transport: timedTransport{next: recipient.Transport, ctx: exchange, cancel: abort, policy: h.config.HTTP, ioState: ioState, owner: owner},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL, pr.Out.Host, pr.Out.Header = outgoing.URL, outgoing.Host, outgoing.Header
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			if wrapped, ok := w.(*deadlineWriter); ok {
 				w = wrapped.ResponseWriter
 			}
 			_ = controller.SetWriteDeadline(deadline)
+			if errors.Is(err, errStreamFull) {
+				w.Header().Set("Retry-After", "1")
+				if req.ProtoMajor == 1 {
+					w.Header().Set("Connection", "close")
+				}
+				rejectRequest(w, req, http.StatusTooManyRequests)
+				return
+			}
 			reject(w, ioState.status(exchange, http.StatusBadGateway))
 		},
 	}
-	if route.Session.Instance().RewriteMountHeaders {
-		proxy.ModifyResponse = func(response *http.Response) error {
+	proxy.ModifyResponse = func(response *http.Response) error {
+		if route.Session.Instance().RewriteMountHeaders {
 			if h.config.RewriteResponse != nil {
-				return h.config.RewriteResponse(route, response)
+				if err := h.config.RewriteResponse(route, response); err != nil {
+					return err
+				}
+			} else if err := rewriteMountResponse(route.Prefix, meta.RawURI, response); err != nil {
+				return err
 			}
-			return rewriteMountResponse(route.Prefix, meta.RawURI, response)
 		}
+		// Classify the final response, including custom header rewriting. The
+		// request has already been dispatched; quota rejection must never retry.
+		if h.config.Streams != nil && req.Method != http.MethodHead && response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotModified && isEventStream(response.Header) {
+			lease, err := h.config.Streams.Acquire(streamUser)
+			if errors.Is(err, resourcebudget.ErrFull) {
+				return errStreamFull
+			}
+			if err != nil {
+				return err
+			}
+			// The handler reference remains live; all tracked body cleanup and
+			// in-flight Read calls must finish before this stream is released.
+			owner.stream = lease
+		}
+		return nil
 	}
 	response := http.NewResponseController(w)
 	_ = response.SetReadDeadline(deadline)

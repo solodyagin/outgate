@@ -12,9 +12,10 @@ import (
 // lease through handler completion AND all tracked body closes/in-flight reads.
 // Cancellation never drops a reference; no worker waits for broken transports.
 type requestOwner struct {
-	mu    sync.Mutex
-	refs  int
-	lease *resourcebudget.RequestLease
+	mu     sync.Mutex
+	refs   int
+	lease  *resourcebudget.RequestLease
+	stream *resourcebudget.StreamLease
 }
 
 func (o *requestOwner) retain() { o.mu.Lock(); o.refs++; o.mu.Unlock() }
@@ -28,6 +29,7 @@ func (o *requestOwner) release() {
 	o.mu.Unlock()
 	if done {
 		o.lease.Release()
+		o.stream.Release()
 	}
 }
 func (o *requestOwner) track(body io.ReadCloser) io.ReadCloser {

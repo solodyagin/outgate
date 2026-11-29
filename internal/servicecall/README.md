@@ -38,3 +38,8 @@ security lease. Тела не буферизуются целиком, timeout �
 до recipient resolution/replay/dispatch. Он сохраняет слот до фактического окончания
 handler и body Read/Close, включая асинхронный upload Close после RoundTrip.
 См. [request budgets и YAML binding](request-budgets.md).
+
+`Config.Streams` подключает общий SSE pool с total и verified issuer+sid ceilings.
+Admission выполняется по окончательному Content-Type до отправки response headers,
+после dispatch; переполнение даёт 429 без retry. Слот удерживается до фактической
+очистки exchange. См. [SSE quotas и ограничения](stream-budgets.md).
