@@ -132,3 +132,9 @@ TLS/registration deadlines из YAML + explicit owner reservations. Его pure 
 budget перед shared readiness/store checks, сохраняя одну token charge на запрос.
 Header/body-idle deadlines применяются в signed dispatch; более короткие security
 leases по-прежнему ограничивают exchange. См. [границы HTTP policy](../servicecall/http-policy.md).
+
+`Config.Service.Requests` может подключить общий total/per-target pool для signed
+exchanges. `deployment.BindRequestResources` связывает required YAML target limit
+с explicit MaxRequests transport reservation. Pool не снимает прежний runtime cap
+перед readiness и удерживает отдельный slot до actual body cleanup, даже если handler
+уже вернулся. См. [границы request budget](../servicecall/request-budgets.md).

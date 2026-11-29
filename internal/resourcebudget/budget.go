@@ -1,4 +1,4 @@
-// Package resourcebudget provides nonblocking connection and charged-byte admission.
+// Package resourcebudget provides nonblocking connection, request and charged-byte admission.
 package resourcebudget
 
 import (

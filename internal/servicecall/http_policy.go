@@ -233,6 +233,7 @@ func operationDeadline(ctx context.Context, idle time.Duration) time.Time {
 }
 
 type timedTransport struct {
+	owner   *requestOwner
 	next    http.RoundTripper
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
@@ -252,6 +253,7 @@ func (t timedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = &limitedBody{ReadCloser: r.Body, remaining: t.policy.MaxRequestBodyBytes, cancel: t.cancel, cause: errRequestTooLarge}
 	}
+	r.Body = t.owner.track(r.Body)
 	response, err := t.next.RoundTrip(r)
 	watch.stop()
 	if t.ctx.Err() != nil {
@@ -276,6 +278,9 @@ func (t timedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		if hasBody {
 			response.Body = &limitedBody{ReadCloser: response.Body, remaining: t.policy.MaxResponseBodyBytes, cancel: t.cancel, cause: errResponseTooLarge}
 		}
+	}
+	if response != nil {
+		response.Body = t.owner.track(response.Body)
 	}
 	return response, nil
 }

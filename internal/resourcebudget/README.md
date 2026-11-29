@@ -40,7 +40,7 @@ sizes/overheads must still be supplied and validated by their runtime owner.
 These reservations cover connection admission in the participating paths. They
 do not measure or bound process RSS, all protocol/library/Go overhead, active HTTP
 handler/stream buffers, UDP listener/socket descriptors, database FDs, source
-snapshots, filesystem cache or CPU. Request/session/FD/rate budgets, budgets for
+snapshots, filesystem cache or CPU. Session/FD/rate budgets, budgets for
 other listeners, fairness and load acceptance remain separate requirements.
 Charging a TCP connection does not keep its reservation after socket Close for an
 independently still-running HTTP handler; such work needs its own resource owner.
@@ -52,3 +52,8 @@ cleanup after forced stop. A shared-gateway test uses a real mTLS QUIC connectio
 to exhaust the pool and checks TCP rejection before TLS; it does not register a
 service or dispatch a signed business call. SQLite warmup and source/store cleanup
 retain their existing contracts.
+
+`RequestBudget` separately reserves total and per-target owned exchanges. It is
+independent of connection charges; sharing requires the same pool pointer.
+See [signed request admission, cleanup ownership and mapping](../servicecall/request-budgets.md).
+It does not turn a connection reservation into request buffers or account for OS FDs.

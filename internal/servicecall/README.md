@@ -33,3 +33,8 @@ Caller admission сверяет реальный TLS SPKI и certificate serial 
 `Config.HTTP` задаёт header/body-idle/optional overall budgets, ограниченные прежним
 security lease. Тела не буферизуются целиком, timeout отменяет exchange без retry.
 См. [точные границы и проверки](http-policy.md).
+
+`Config.Requests` подключает общий total/per-target pool для authorized exchanges
+до recipient resolution/replay/dispatch. Он сохраняет слот до фактического окончания
+handler и body Read/Close, включая асинхронный upload Close после RoundTrip.
+См. [request budgets и YAML binding](request-budgets.md).

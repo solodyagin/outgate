@@ -96,4 +96,7 @@ evidence and measured reservations; complete launch mapping remains unfinished.
 overall deadlines and independent streaming request/response byte limits. The gate
 remains outside shared readiness and the deadlines cannot extend existing security
 leases. See [HTTP policy behavior](../servicecall/http-policy.md).
-WebSocket/session/target/FD limits and full launch-profile inventory remain deferred.
+`BindRequestResources` maps the required target concurrency and explicit transport
+`MaxRequests` reservation into an owned-request pool, retained through handler and
+body cleanup. It runs after transport binding; see [request budget semantics](../servicecall/request-budgets.md).
+WebSocket/user-session/stream/FD limits and full launch-profile inventory remain deferred.

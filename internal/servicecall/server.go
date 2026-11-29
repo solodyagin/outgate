@@ -19,6 +19,7 @@ import (
 	v1 "github.com/solodyagin/outgate-sdk/protocol/v1"
 	"github.com/solodyagin/outgate/internal/peeridentity"
 	"github.com/solodyagin/outgate/internal/registry"
+	"github.com/solodyagin/outgate/internal/resourcebudget"
 )
 
 var (
@@ -55,6 +56,9 @@ type Replay interface {
 }
 
 type Config struct {
+	// Requests optionally shares owned-exchange total/per-target reservations.
+	// Nil leaves this boundary unconfigured; connection and runtime caps still apply.
+	Requests           *resourcebudget.RequestBudget
 	HTTP               HTTPPolicy
 	GlobalRate         GlobalRate
 	Certificate        tls.Certificate
@@ -97,6 +101,9 @@ func NewServer(config Config) (*http.Server, error) {
 	policy, err := config.HTTP.normalized()
 	if err != nil {
 		return nil, err
+	}
+	if config.Requests != nil && config.Requests.Limits().Total == 0 {
+		return nil, ErrConfig
 	}
 	config.HTTP = policy
 	bucket, err := newRequestBucket(config.GlobalRate)
@@ -232,6 +239,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		rejectRequest(w, req, statusFor(err))
 		return
 	}
+	var owner *requestOwner
+	if h.config.Requests != nil {
+		lease, err := h.config.Requests.Acquire(route.ServiceID)
+		if err != nil {
+			if errors.Is(err, resourcebudget.ErrFull) {
+				w.Header().Set("Retry-After", "1")
+				if req.ProtoMajor == 1 {
+					w.Header().Set("Connection", "close")
+				}
+				rejectRequest(w, req, http.StatusTooManyRequests)
+			} else {
+				rejectRequest(w, req, http.StatusServiceUnavailable)
+			}
+			return
+		}
+		owner = &requestOwner{refs: 1, lease: lease}
+		defer owner.release()
+	}
 	recipient, err := h.config.Resolve(ctx, route)
 	if err != nil {
 		rejectRequest(w, req, statusFor(err))
@@ -309,7 +334,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}()
 	proxy := httputil.ReverseProxy{
-		Transport: timedTransport{next: recipient.Transport, ctx: exchange, cancel: abort, policy: h.config.HTTP, ioState: ioState},
+		Transport: timedTransport{next: recipient.Transport, ctx: exchange, cancel: abort, policy: h.config.HTTP, ioState: ioState, owner: owner},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL, pr.Out.Host, pr.Out.Header = outgoing.URL, outgoing.Host, outgoing.Header
 		},

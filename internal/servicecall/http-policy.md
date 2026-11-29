@@ -74,7 +74,8 @@ Reader/Close ownership and the prohibition on business retry are unchanged.
 response_header_timeout/body_idle_timeout/
 request_timeout and security.rate_limits signed_per_second/signed_burst, with schema
 defaults and override rejection. StatePlan uses the same signed rate/burst for replay
-capacity validation. Other routing/WebSocket/session/target/FD limits,
+capacity validation. [Owned total/per-target request budgets](request-budgets.md) bind separately.
+Other routing/WebSocket/session/FD limits,
 browser ingress, full launch-profile validation and production/load acceptance remain
 outside this boundary.
 
