@@ -93,6 +93,7 @@ now combines all four projections from one YAML document with explicit installat
 evidence and measured reservations; complete launch mapping remains unfinished.
 
 `BindHTTPPolicy` maps signed ingress rate/burst and routing HTTP header/body-idle/
-overall deadlines. The gate remains outside shared readiness and the deadlines
-cannot extend existing security leases. See [HTTP policy behavior](../servicecall/http-policy.md).
-Body-size/WebSocket/session/FD limits and full launch-profile inventory remain deferred.
+overall deadlines and independent streaming request/response byte limits. The gate
+remains outside shared readiness and the deadlines cannot extend existing security
+leases. See [HTTP policy behavior](../servicecall/http-policy.md).
+WebSocket/session/target/FD limits and full launch-profile inventory remain deferred.

@@ -9,9 +9,13 @@ import (
 	"time"
 )
 
-// HTTPPolicy adds exchange deadlines; existing security/context deadlines always win.
+// HTTPPolicy bounds exchange time and body bytes; security/context deadlines always win.
 // Zero header/idle values select 60s; zero RequestTimeout disables only that budget.
-type HTTPPolicy struct{ ResponseHeaderTimeout, BodyIdleTimeout, RequestTimeout time.Duration }
+// Zero body limits select 100 MiB, independently for each direction.
+type HTTPPolicy struct {
+	ResponseHeaderTimeout, BodyIdleTimeout, RequestTimeout time.Duration
+	MaxRequestBodyBytes, MaxResponseBodyBytes              int64
+}
 type GlobalRate struct{ PerSecond, Burst int }
 type requestBucket struct {
 	mu      sync.Mutex
@@ -49,20 +53,32 @@ func (p HTTPPolicy) normalized() (HTTPPolicy, error) {
 	if p.ResponseHeaderTimeout < 0 || p.BodyIdleTimeout < 0 || p.RequestTimeout < 0 {
 		return p, ErrConfig
 	}
+	if p.MaxRequestBodyBytes < 0 || p.MaxResponseBodyBytes < 0 ||
+		p.MaxRequestBodyBytes > 9007199254740991 || p.MaxResponseBodyBytes > 9007199254740991 {
+		return p, ErrConfig
+	}
 	if p.ResponseHeaderTimeout == 0 {
 		p.ResponseHeaderTimeout = time.Minute
 	}
 	if p.BodyIdleTimeout == 0 {
 		p.BodyIdleTimeout = time.Minute
 	}
+	if p.MaxRequestBodyBytes == 0 {
+		p.MaxRequestBodyBytes = 100 << 20
+	}
+	if p.MaxResponseBodyBytes == 0 {
+		p.MaxResponseBodyBytes = 100 << 20
+	}
 	return p, nil
 }
 
 var (
-	errRequestTimeout = errors.New("outgate: HTTP request timeout")
-	errHeaderTimeout  = errors.New("outgate: response header timeout")
-	errUploadIdle     = errors.New("outgate: upload idle timeout")
-	errDownloadIdle   = errors.New("outgate: downstream idle timeout")
+	errRequestTooLarge  = errors.New("outgate: request body limit exceeded")
+	errResponseTooLarge = errors.New("outgate: response body limit exceeded")
+	errRequestTimeout   = errors.New("outgate: HTTP request timeout")
+	errHeaderTimeout    = errors.New("outgate: response header timeout")
+	errUploadIdle       = errors.New("outgate: upload idle timeout")
+	errDownloadIdle     = errors.New("outgate: downstream idle timeout")
 )
 
 type ingressHandler struct {
@@ -74,6 +90,15 @@ type ingressHandler struct {
 func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !h.bucket.take(time.Now()) {
 		reject(w, http.StatusTooManyRequests)
+		return
+	}
+	if h.policy.MaxRequestBodyBytes > 0 && r.ContentLength > h.policy.MaxRequestBodyBytes {
+		// Do not let net/http drain a slow unread HTTP/1 body before the 413.
+		// HTTP/2 closes only this request stream when the handler returns.
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		reject(w, http.StatusRequestEntityTooLarge)
 		return
 	}
 	if h.policy.RequestTimeout > 0 {
@@ -98,6 +123,10 @@ func rejectRequest(w http.ResponseWriter, r *http.Request, status int) {
 }
 func timeoutStatus(ctx context.Context, fallback int) int {
 	switch context.Cause(ctx) {
+	case errRequestTooLarge:
+		return http.StatusRequestEntityTooLarge
+	case errResponseTooLarge:
+		return http.StatusBadGateway
 	case errRequestTimeout, errHeaderTimeout, errDownloadIdle, context.DeadlineExceeded:
 		return http.StatusGatewayTimeout
 	case errUploadIdle:
@@ -220,6 +249,9 @@ func (t timedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	} else {
 		r.Body = &idleBody{ReadCloser: r.Body, ctx: t.ctx, idle: t.policy.BodyIdleTimeout, cancel: t.cancel, cause: errUploadIdle, ioState: t.ioState, remaining: r.ContentLength, headers: watch}
 	}
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = &limitedBody{ReadCloser: r.Body, remaining: t.policy.MaxRequestBodyBytes, cancel: t.cancel, cause: errRequestTooLarge}
+	}
 	response, err := t.next.RoundTrip(r)
 	watch.stop()
 	if t.ctx.Err() != nil {
@@ -231,8 +263,19 @@ func (t timedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return response, err
 	}
+	hasBody := response != nil && r.Method != http.MethodHead && response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotModified
+	if hasBody && response.ContentLength > t.policy.MaxResponseBodyBytes {
+		t.cancel(errResponseTooLarge)
+		if response.Body != nil {
+			_ = response.Body.Close()
+		}
+		return nil, errResponseTooLarge
+	}
 	if response != nil && response.Body != nil {
 		response.Body = &idleBody{ReadCloser: response.Body, ctx: t.ctx, idle: t.policy.BodyIdleTimeout, cancel: t.cancel, cause: errDownloadIdle, remaining: -1}
+		if hasBody {
+			response.Body = &limitedBody{ReadCloser: response.Body, remaining: t.policy.MaxResponseBodyBytes, cancel: t.cancel, cause: errResponseTooLarge}
+		}
 	}
 	return response, nil
 }
@@ -260,6 +303,10 @@ func (s *exchangeIO) status(ctx context.Context, fallback int) int {
 	reason := s.failure
 	s.mu.Unlock()
 	switch reason {
+	case errRequestTooLarge:
+		return http.StatusRequestEntityTooLarge
+	case errResponseTooLarge:
+		return http.StatusBadGateway
 	case errUploadIdle:
 		return http.StatusRequestTimeout
 	case errHeaderTimeout, errDownloadIdle, errRequestTimeout, context.DeadlineExceeded:

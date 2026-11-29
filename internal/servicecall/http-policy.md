@@ -1,4 +1,4 @@
-# Signed HTTP admission and deadlines
+# Signed HTTP admission, deadlines and body limits
 
 `Config.GlobalRate` is one fixed token bucket for the dedicated listener, across
 all callers. A positive PerSecond/Burst (up to 2147483647) enforces the configured
@@ -51,10 +51,30 @@ header budget while body operations keep making progress. The wrappers preserve
 ResponseController access to the underlying writer and do not modify signed URI,
 Host or signature metadata. A transport request is cloned before its Body is wrapped.
 
-`deployment.BindHTTPPolicy` maps routing response_header_timeout/body_idle_timeout/
+`MaxRequestBodyBytes` and `MaxResponseBodyBytes` independently default to 100 MiB
+for zero API fields. Negative values or values above the schema maximum
+9007199254740991 fail configuration. Declared request lengths above the limit
+receive 413 before runtime/auth/replay/dispatch work (after rate admission).
+HTTP/1 rejects close the connection to avoid draining a slow unread upload; HTTP/2
+ends only the rejected request stream.
+Declared response lengths above the limit cancel dispatch, close the upstream body
+without reading it and return 502 before forwarding response headers. HEAD/204/304
+representation lengths do not count as transferred response bodies.
+
+For streamed bodies, each reader exposes at most its remaining budget, then probes
+one additional byte to distinguish exact EOF from overflow. The probe retains the
+body idle/security deadlines; no body-sized allocation or helper pump is introduced.
+Overflow cancels the exchange. Upload overflow before response headers returns 413;
+response overflow after headers aborts the HTTP stream. An early upstream response
+can precede completion of the upload; overflow detected after response headers can
+only abort the stream. Unread bytes are not eagerly consumed to discover overflow.
+Reader/Close ownership and the prohibition on business retry are unchanged.
+
+`deployment.BindHTTPPolicy` maps routing max_request_body_bytes/max_response_body_bytes,
+response_header_timeout/body_idle_timeout/
 request_timeout and security.rate_limits signed_per_second/signed_burst, with schema
 defaults and override rejection. StatePlan uses the same signed rate/burst for replay
-capacity validation. Other routing/body-size/WebSocket/session/target/FD limits,
+capacity validation. Other routing/WebSocket/session/target/FD limits,
 browser ingress, full launch-profile validation and production/load acceptance remain
 outside this boundary.
 
@@ -64,3 +84,8 @@ They check exactly-once rate admission before runtime work and unchanged replay/
 dispatch counts on 429. A delayed upload/backpressure case verifies that upload time
 is not charged as response-header wait. These are not full signed exchanges through
 the shared QUIC runtime after the real 120s replay recovery barrier.
+
+Body-limit tests cover signed mTLS HTTP/1.1 and HTTP/2 ingress with declared and
+unknown lengths, exact-limit EOF, cancellation causes, no retry, response-body
+closure and no replay reservation for declared oversize requests. They use the
+same controlled dispatch boundary rather than a full shared QUIC runtime.
