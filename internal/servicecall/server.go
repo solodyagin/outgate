@@ -57,6 +57,7 @@ type Replay interface {
 }
 
 type Config struct {
+	Revocations *RevocationConfig // explicit authenticated user snapshot endpoint; nil keeps404
 	// Requests optionally shares owned-exchange total/per-target reservations.
 	// Nil leaves this boundary unconfigured; connection and runtime caps still apply.
 	Requests *resourcebudget.RequestBudget
@@ -105,6 +106,7 @@ type handler struct {
 	verifier    *delivery.Verifier
 	signer      *httpsig.Profile
 	authorities map[string]struct{}
+	revocations *revocationEndpoint
 }
 
 // NewServer prepares the dedicated mTLS listener. The runtime owns listener
@@ -112,6 +114,10 @@ type handler struct {
 // Preserve Handler/ConnContext and use ShutdownServer before closing borrowed
 // stores when renewal is enabled.
 func NewServer(config Config) (*http.Server, error) {
+	revocations, err := newRevocationEndpoint(config.Revocations)
+	if err != nil {
+		return nil, err
+	}
 	policy, err := config.HTTP.normalized()
 	if err != nil {
 		return nil, err
@@ -167,7 +173,7 @@ func NewServer(config Config) (*http.Server, error) {
 	}
 	var owners *handlerOwners
 	var connContext func(context.Context, net.Conn) context.Context
-	if config.Renewal != nil {
+	if config.Renewal != nil || revocations != nil {
 		owners = newHandlerOwners()
 		connContext = func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, ingressConnectionKey{}, conn)
@@ -180,7 +186,7 @@ func NewServer(config Config) (*http.Server, error) {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    32768,
-		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities}, bucket: bucket, policy: policy, owners: owners},
+		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities, revocations: revocations}, bucket: bucket, policy: policy, owners: owners},
 	}, nil
 }
 
@@ -197,10 +203,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	meta, fields, err := requestMetadata(req)
 	if err != nil {
+		if h.revocations != nil && req.URL != nil && req.URL.Path == "/outgate/revocations" && req.URL.RawPath == "" {
+			revocationReject(w, req, http.StatusBadRequest)
+			return
+		}
+
 		rejectRequest(w, req, http.StatusUnauthorized)
 		return
 	}
 	path, _ := v1.DecodeRoutePath(meta.RawURI) // metadata validation already checked it
+	if path == "/outgate/revocations" && req.URL.Path == path && req.URL.RawPath == "" && h.revocations != nil {
+		h.revocations.serve(w, req, peer, fields.Get("X-Outgate-Deployment-Grant-Id"))
+		return
+	}
 	if v1.MatchesPrefix("/outgate/discovery", path) || v1.MatchesPrefix("/outgate/revocations", path) {
 		rejectRequest(w, req, http.StatusNotFound)
 		return
@@ -492,7 +507,7 @@ func statusFor(err error) int {
 }
 
 func reject(w http.ResponseWriter, status int) {
-	if status == http.StatusServiceUnavailable {
+	if status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests {
 		w.Header().Set("Retry-After", "1")
 	}
 	if status == http.StatusConflict {

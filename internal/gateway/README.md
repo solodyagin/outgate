@@ -146,3 +146,11 @@ Renewal не продлевает certificate/JWT/recipient/HTTP hard deadlines;
 не ждёт зависший callback, а runtime удерживает stores до его завершения.
 Это gateway-side boundary; independent SDK incoming lease пока остаётся ≤5s.
 См. [security renewal и ограничения](../servicecall/security-renewal.md).
+
+
+Explicit `Service.Revocations` использует тот же owned ControlStore: передавайте
+Store=nil, runtime привязывает свой pointer без изменения caller configuration.
+Попытка подставить prebound/foreign store отклоняется. Rate/MaxActive/read-policy
+callback и timeout задаются явно по [endpoint contract](../servicecall/revocations.md).
+Shared readiness/MaxRequests/connection budgets и handler/store shutdown guard
+сохраняются; endpoint не обходит replay recovery barrier общего runtime.

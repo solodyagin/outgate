@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -89,6 +90,9 @@ type ingressHandler struct {
 }
 
 func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL != nil && (r.URL.Path == "/outgate/revocations" || strings.HasPrefix(r.URL.Path, "/outgate/revocations/")) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if h.owners != nil {
 		if !h.owners.begin() {
 			reject(w, http.StatusServiceUnavailable)

@@ -15,6 +15,7 @@ import (
 
 	"github.com/solodyagin/outgate-sdk/delivery"
 	"github.com/solodyagin/outgate-sdk/httpsig"
+	"github.com/solodyagin/outgate/internal/controlstate"
 	"github.com/solodyagin/outgate/internal/peeridentity"
 	"github.com/solodyagin/outgate/internal/registry"
 	"github.com/solodyagin/outgate/internal/resourcebudget"
@@ -89,7 +90,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	if config.MaxRequests < 1 || config.MaxRequests > 1000000 || config.KeyHealth == nil ||
 		config.Connections.MaxConnections < 1 || config.Connections.ConnectionsPerIP < 1 || config.Connections.ConnectionsPerIP > config.Connections.MaxConnections ||
 		len(s.Certificate.Certificate) != 0 || s.Certificate.PrivateKey != nil || s.ClientRoots != nil || s.TrustDomain != "" ||
-		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || s.RenewSecurity != nil || config.State.Store != nil {
+		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || s.RenewSecurity != nil || config.State.Store != nil || s.Revocations != nil && s.Revocations.Store != nil {
 		return nil, servicecall.ErrConfig
 	}
 	active, err := activeRecipientKeys(config)
@@ -132,6 +133,10 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	s.TrustDomain = config.Tunnel.Admission.TrustDomain
 	s.Routes, s.Replay, s.ReplayNamespace = tunnel.Routes(), tunnel.ReplayStore(), config.Tunnel.Replay.Namespace
 	config.State.Store = tunnel.ControlStore()
+	s, err = bindRevocationStore(s, tunnel.ControlStore())
+	if err != nil {
+		return fail(err)
+	}
 	s, err = bindRecipientAdmission(s, config.State, exactResolver(tunnel.Session), active)
 	if err != nil {
 		return fail(err)
@@ -272,6 +277,7 @@ func (r *Runtime) serveHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if r.active >= r.maxRequests {
+		w.Header().Set("Retry-After", "1")
 		r.mu.Unlock()
 		http.Error(w, "busy", http.StatusTooManyRequests)
 		return
@@ -502,4 +508,19 @@ func (l *servingListener) Accept() (net.Conn, error) {
 		l.runtime.mu.Unlock()
 	}
 	return conn, err
+}
+
+// Revocation reads share the runtime's owned control state and handler shutdown.
+// A caller cannot inject another borrowed database into this endpoint.
+func bindRevocationStore(config servicecall.Config, store *controlstate.Store) (servicecall.Config, error) {
+	if config.Revocations == nil {
+		return config, nil
+	}
+	if config.Revocations.Store != nil || store == nil {
+		return servicecall.Config{}, servicecall.ErrConfig
+	}
+	owned := *config.Revocations
+	owned.Store = store
+	config.Revocations = &owned
+	return config, nil
 }
