@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACTS = ['tests/fixtures/protocol/v1/verify.py', 'tests/verify_protocol_schema.py', 'tests/verify_admin_openapi.py', 'tests/verify_config.py', 'tests/verify_credentials.py', 'tests/verify_discovery.py']
+CONTRACTS = ['tests/verify_revocations.py', 'tests/fixtures/protocol/v1/verify.py', 'tests/verify_protocol_schema.py', 'tests/verify_admin_openapi.py', 'tests/verify_config.py', 'tests/verify_credentials.py', 'tests/verify_discovery.py']
 SMOKE = True
 
 

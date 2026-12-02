@@ -280,6 +280,13 @@ Store key: leg + verifier namespace + caller service + key_id + nonce. Atomic un
 
 [signatures.json](../tests/fixtures/protocol/v1/signatures.json) содержит test-only key, точные component values, Signature-Input, signature base, HMAC hex и Signature для development/production, background/user, HTTP/HTTP3/WebSocket, empty query, escaped UTF-8, multivalue RFC canonicalization и instance/revision binding. Время в vectors фиксировано; это cryptographic test, не действующий credential. [verify.py](../tests/fixtures/protocol/v1/verify.py) проверяет HMAC и negative tampering без сети/ключей production. Совпадение HMAC не заменяет тест verifier state/authorization.
 
+### 9.5. Filtered user revocation HTTPS document
+
+Нормативный service-mTLS user snapshot/delta контракт: [revocations](revocations.md),
+[user schema](user-revocations.schema.json), golden corpus `tests/fixtures/revocations/v1`.
+Он не передаётся по control stream, не меняет minor/ALPN и не предоставляет
+credential revocation freshness. Codec не подтверждает authority/completeness.
+
 ## 10. Discovery, mount и transport metadata
 
 Логический helper SDK разрешает target+mount через service mTLS discovery API, строит публичный raw URI и подписывает ожидаемый route_revision. Endpoint/authorization/cache — ТЗ 3.22; discovery не ходит в target handler и не разрешает доступ сам по себе. Route revision mismatch — 409 до nonce reserve/dispatch, cache invalidation без automatic business retry.
