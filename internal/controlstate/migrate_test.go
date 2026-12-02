@@ -17,6 +17,8 @@ func legacyDatabase(t *testing.T) (Config, Command, Result) {
 	result, err := s.Revoke(t.Context(), c)
 	must(t, err)
 	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE user_revocations;
+ DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
  DROP INDEX security_results_action;
  DROP TABLE registration_generations;
@@ -45,6 +47,8 @@ func TestUpgradeV3PreservesGenerationFenceAndRequiresRegistryBootstrap(t *testin
 	revision, err := s.Revision(t.Context())
 	must(t, err)
 	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE user_revocations;
+ DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
  DROP INDEX security_results_action;
  ALTER TABLE control_metadata RENAME TO metadata_v4;
@@ -98,6 +102,8 @@ func TestFailedV3UpgradeRollsBackRegistryAddition(t *testing.T) {
 	c := securityConfig(t)
 	s := fixture(t, c)
 	_, err := s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE user_revocations;
+ DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
  DROP INDEX security_results_action;
  ALTER TABLE control_metadata RENAME TO metadata_v4;
@@ -202,6 +208,8 @@ func TestUpgradeV2PreservesGrantsAndPolicies(t *testing.T) {
 	revision, err := s.Revision(t.Context())
 	must(t, err)
 	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE user_revocations;
+ DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
  DROP INDEX security_results_action;
  DROP TABLE registration_generations;
@@ -231,4 +239,87 @@ func TestUpgradeV2PreservesGrantsAndPolicies(t *testing.T) {
 	lease, err := upgraded.AcquireRegistration(t.Context(), issued.DeploymentGrant, p, reg)
 	must(t, err)
 	lease.Release()
+}
+
+func TestUpgradeV4PreservesRegistryAndLeavesUserSourceDisabled(t *testing.T) {
+	c, cfg := registryConfigs(t)
+	s := fixture(t, c)
+	r := bootstrapRegistry(t, s, cfg)
+	data := registryData(t, r)
+	before, err := s.LoadRegistry(t.Context(), cfg, 0)
+	must(t, err)
+	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE user_revocations;
+ DROP TABLE user_revocation_state;
+ ALTER TABLE control_metadata RENAME TO metadata_v5;
+ CREATE TABLE control_metadata(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL CHECK(version=4),epoch BLOB NOT NULL CHECK(length(epoch)=32),revision TEXT NOT NULL) STRICT;
+ INSERT INTO control_metadata SELECT id,4,epoch,revision FROM metadata_v5;
+ DROP TABLE metadata_v5;
+ COMMIT;`)
+	must(t, err)
+	must(t, s.Close())
+	if opened, err := Open(t.Context(), c); err == nil {
+		opened.Close()
+		t.Fatal("Open migrated v4 implicitly")
+	}
+	enabled := c
+	enabled.UserRevocations = &UserRevocationConfig{Capacity: 4, MaxBatch: 4, Principals: map[string][]string{"publisher-a": {issuerA}}, Recipients: map[string][]string{"api": {issuerA}}}
+	if err := Upgrade(t.Context(), enabled); !errors.Is(err, ErrConfig) {
+		t.Fatal("migration invented complete user state", err)
+	}
+	must(t, Upgrade(t.Context(), c))
+	must(t, Upgrade(t.Context(), c))
+	if old, err := openVersion(t.Context(), c, 4); err == nil {
+		old.Close()
+		t.Fatal("old reader accepted v5")
+	}
+	upgraded, err := Open(t.Context(), c)
+	must(t, err)
+	defer upgraded.Close()
+	after, err := upgraded.LoadRegistry(t.Context(), cfg, 0)
+	must(t, err)
+	if string(after.Data) != string(data) || after.Commit != before.Commit || after.Revision != before.Revision {
+		t.Fatal("upgrade changed registry/revision")
+	}
+	events, err := upgraded.Events(t.Context(), 0, 200)
+	must(t, err)
+	if len(events) != 1 {
+		t.Fatal("upgrade lost pending registry audit")
+	}
+	if _, err := upgraded.UserRevocations(t.Context(), UserRevocationQuery{ServiceID: "api"}); !errors.Is(err, ErrDenied) {
+		t.Fatal("legacy user source enabled", err)
+	}
+	must(t, upgraded.Close())
+	if opened, err := Open(t.Context(), enabled); err == nil {
+		opened.Close()
+		t.Fatal("configuration enabled empty upgraded user source")
+	}
+}
+
+func TestFailedV4UpgradeRollsBackUserSchemaAndMetadata(t *testing.T) {
+	c := configuration(t)
+	s := fixture(t, c)
+	_, err := s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE user_revocations;
+ DROP TABLE user_revocation_state;
+ ALTER TABLE control_metadata RENAME TO metadata_v5;
+ CREATE TABLE control_metadata(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL CHECK(version=4),epoch BLOB NOT NULL CHECK(length(epoch)=32),revision TEXT NOT NULL) STRICT;
+ INSERT INTO control_metadata SELECT id,4,epoch,revision FROM metadata_v5;
+ DROP TABLE metadata_v5;
+ CREATE TABLE user_revocations(conflicting INTEGER);
+ COMMIT;`)
+	must(t, err)
+	must(t, s.Close())
+	if err := Upgrade(t.Context(), c); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("conflicting partial schema migrated", err)
+	}
+	old, err := openVersion(t.Context(), c, 4)
+	must(t, err)
+	defer old.Close()
+	assertRevision(t, old, 1)
+	var count int
+	must(t, old.db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name='user_revocation_state'").Scan(&count))
+	if count != 0 {
+		t.Fatal("failed upgrade left partial user metadata")
+	}
 }

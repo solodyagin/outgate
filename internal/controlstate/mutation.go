@@ -15,6 +15,12 @@ import (
 // Only sanitized results enter security_results; its callback must never return
 // a credential or secret digest in the result or event target.
 func (s *Store) securityMutation(ctx context.Context, c Change, action string, request any, apply func(*sql.Tx, uint64, time.Time) ([]byte, Target, error)) ([]byte, bool, error) {
+	return s.securityMutationGuarded(ctx, c, action, request, nil, apply)
+}
+
+// A guard runs inside the same transaction before operation deduplication.
+// This keeps current authorization/source fences mandatory even for retries.
+func (s *Store) securityMutationGuarded(ctx context.Context, c Change, action string, request any, guard func(*sql.Tx, time.Time) error, apply func(*sql.Tx, uint64, time.Time) ([]byte, Target, error)) ([]byte, bool, error) {
 	now := time.Now().UTC()
 	if !c.valid(now) {
 		return nil, false, ErrConfig
@@ -37,6 +43,15 @@ func (s *Store) securityMutation(ctx context.Context, c Change, action string, r
 	revision, err := s.metadata(ctx, tx)
 	if err != nil {
 		return nil, false, err
+	}
+	if guard != nil {
+		now = time.Now().UTC() // acquire time, not time spent waiting for the owner
+		if !c.valid(now) {
+			return nil, false, ErrConfig
+		}
+		if err := guard(tx, now); err != nil {
+			return nil, false, err
+		}
 	}
 	var previous []byte
 	var previousAction sql.NullString

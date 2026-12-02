@@ -1,5 +1,5 @@
 // Package controlstate persists gateway control mutations. The current schema
-// implements credential revocations, grants, access and registry snapshots.
+// implements credential/user revocations, grants, access and registry snapshots.
 package controlstate
 
 import (
@@ -22,6 +22,7 @@ var (
 )
 
 type Config struct {
+	UserRevocations *UserRevocationConfig // explicit trusted source configuration; nil disables user source
 	// Services is the trusted configured registration path allowlist.
 	Services         map[string][]string
 	RootFrontend     string

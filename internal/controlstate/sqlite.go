@@ -11,12 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"modernc.org/sqlite"
 )
 
 const schema = `
-CREATE TABLE control_metadata(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version=4), epoch BLOB NOT NULL CHECK(length(epoch)=32), revision TEXT NOT NULL) STRICT;
+CREATE TABLE control_metadata(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version=5), epoch BLOB NOT NULL CHECK(length(epoch)=32), revision TEXT NOT NULL) STRICT;
 CREATE TABLE credential_revocations(kind TEXT NOT NULL, service_id TEXT NOT NULL, value TEXT NOT NULL, revision TEXT NOT NULL, revoked_at TEXT NOT NULL, PRIMARY KEY(kind,service_id,value)) STRICT;
 CREATE TABLE control_operations(id TEXT PRIMARY KEY, fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32), revision TEXT NOT NULL, revoked_at TEXT NOT NULL) STRICT;
 CREATE TABLE control_outbox(id TEXT PRIMARY KEY REFERENCES control_operations(id), revision TEXT NOT NULL UNIQUE, payload BLOB NOT NULL) STRICT;
@@ -34,6 +35,7 @@ type Store struct {
 	db             *sql.DB
 	owner          *os.File
 	config         Config
+	userConfigHash []byte
 	files          [3]os.FileInfo // database, WAL, owner lock
 	closeErr       error
 }
@@ -56,7 +58,11 @@ func (c Config) normalized() (Config, error) {
 		return Config{}, ErrConfig
 	}
 	c.Path = path
-	return normalizeServices(c)
+	c, err = normalizeServices(c)
+	if err != nil {
+		return Config{}, err
+	}
+	return normalizeUserRevocations(c)
 }
 
 func openDB(path string) *sql.DB {
@@ -144,10 +150,13 @@ func Initialize(ctx context.Context, config Config) error {
 		return ErrUnavailable
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, schema+securitySchema+registrationSchema+registrySchema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema+securitySchema+registrationSchema+registrySchema+userRevocationSchema); err != nil {
 		return ErrUnavailable
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO control_metadata VALUES(1,4,?,'1')", config.Epoch[:]); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO control_metadata VALUES(1,5,?,'1')", config.Epoch[:]); err != nil {
+		return ErrUnavailable
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO user_revocation_state VALUES(1,?,0)", userRevocationHash(config.UserRevocations)); err != nil {
 		return ErrUnavailable
 	}
 	if err := tx.Commit(); err != nil {
@@ -157,9 +166,9 @@ func Initialize(ctx context.Context, config Config) error {
 }
 
 // Open requires provisioned DB/WAL/owner files, the expected epoch, and schema
-// version 4. Missing/corrupt/restored state is never replaced with an empty DB.
+// version 5. Missing/corrupt/restored state is never replaced with an empty DB.
 func Open(ctx context.Context, config Config) (*Store, error) {
-	return openVersion(ctx, config, 4)
+	return openVersion(ctx, config, 5)
 }
 
 func openVersion(ctx context.Context, config Config, version int) (*Store, error) {
@@ -171,7 +180,7 @@ func openVersion(ctx context.Context, config Config, version int) (*Store, error
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{owner: owner, config: config, version: version}
+	store := &Store{owner: owner, config: config, version: version, userConfigHash: userRevocationHash(config.UserRevocations)}
 	for i, path := range store.paths() {
 		store.files[i], err = fileInfo(path)
 		if err != nil {
@@ -219,6 +228,16 @@ func openVersion(ctx context.Context, config Config, version int) (*Store, error
 			err = metadataErr
 			if err == nil {
 				_, _, err = store.readRegistry(ctx, conn, revision)
+			}
+		}
+		if err == nil && version >= 5 {
+			rows, queryErr := conn.QueryContext(ctx, "SELECT kind,issuer,value,expires_sec,revision,recipient FROM user_revocations LIMIT 0")
+			err = queryErr
+			if rows != nil {
+				err = rows.Close()
+			}
+			if err == nil {
+				err = store.userRevocationState(ctx, conn, time.Now().UTC())
 			}
 		}
 		_ = conn.Close()

@@ -2,7 +2,7 @@
 
 Implements the initial storage part of [requirements §§3.23 and 5.5.1–5.5.2](../../docs/requirements.md), using the target kinds from [Admin API](../../docs/admin-openapi.yaml).
 
-`Initialize` explicitly provisions schema version 4 in a dedicated control database. `Open` requires the existing database, WAL and owner file, a matching independently provisioned epoch, SQLite WAL/FULL, foreign keys and a successful integrity check. Missing, corrupt or unsupported state is rejected. Published v1/v2/v3 installations require explicit `Upgrade(ctx, config)` while stopped: it takes the owner lock and transactionally preserves epoch, revision, revocations, grants/access, generation checkpoints, operations and pending outbox, adding only missing tables and the registry snapshot sentinel. `Open` never migrates automatically; older readers reject v4 metadata. Repeating Upgrade on valid v4 state is harmless. Legacy layouts never persisted route ownership: migration cannot reconstruct it or declare the registry ready. The epoch is a restore fence supplied by trusted deployment state; detecting an authorized restore and advancing that fence remain deployment responsibilities. Never derive the expected epoch from the database being checked.
+`Initialize` explicitly provisions schema version 5 in a dedicated control database. `Open` requires the existing database, WAL and owner file, a matching independently provisioned epoch, SQLite WAL/FULL, foreign keys and a successful integrity check. Missing, corrupt or unsupported state is rejected. Published v1/v2/v3/v4 installations require explicit `Upgrade(ctx, config)` while stopped: it takes the owner lock and transactionally preserves epoch, revision, revocations, grants/access, generation checkpoints, operations and pending outbox, adding only missing tables, the registry snapshot sentinel where required, and disabled user-revocation metadata. `Open` never migrates automatically; older readers reject v5 metadata. Repeating Upgrade on valid v5 state is harmless. Legacy layouts never persisted route ownership: migration cannot reconstruct it or declare the registry ready. The epoch is a restore fence supplied by trusted deployment state; detecting an authorized restore and advancing that fence remain deployment responsibilities. Never derive the expected epoch from the database being checked.
 
 The process holds an exclusive nonblocking OS lock on the persistent `.owner` file (Linux flock, Windows LockFileEx). A second process is rejected. Do not delete the lock file while running. Operations check database/WAL/owner file identities, and `Close` waits for checked-out operations before releasing ownership. Unsupported operating systems fail closed. Files are provisioned with owner-only Unix permissions; deployment must also set appropriate Windows directory/file ACLs.
 
@@ -124,3 +124,72 @@ responsibilities. DurableAdmission supplies bounded per-session renewal and
 SQLiteAdmissionSecurity health checks, including registered-but-unready warmup.
 `Routes().CheckPublication()` rejects a closed publication barrier before
 credential hashing/storage; it does not prove store health.
+
+
+## Authoritative user revocations
+
+`Config.UserRevocations` explicitly provisions a new installation's empty
+user-revocation authority during `Initialize`. Nil disables this source. Trusted
+`Principals` map authenticated issuer-publisher names to exact issuer strings;
+`Recipients` map configured service IDs to all accepted issuers. All maps/slices
+are validated, copied and sorted; a persisted SHA-256 fence binds their full
+configuration including Capacity (1…1000000) and MaxBatch (1…4096, ≤Capacity).
+Each map is bounded to256 principals/recipients, each issuer list to32, and raw
+configuration strings to1 MiB. Changing or removing this configuration makes Open
+and source operations fail closed; changing filters never silently reuses a delta
+cursor. Authenticated reconfiguration/import/bootstrap of historical user state
+is future work. Do not initialize an empty authority for an existing identity
+realm with outstanding revocations, or infer its expected epoch from the DB.
+
+`RevokeUser(ctx, Change, UserRevocation)` accepts trusted in-process ingestion,
+not unverified HTTP/JWT input. Its caller must derive Actor from authenticated
+state and recheck current credential/publisher authorization on every call,
+including retries. The store independently checks the configured exact issuer
+scope before deduplication. Sid/issuer_key revocations apply to every configured
+recipient of that issuer. A jti requires exact `RecipientService` equal to the
+assertion's audience; a recipient must accept that issuer. An existing issuer/jti
+cannot be rebound to another audience. Retention covers all affected claims and
+sessions plus skew; this source cannot infer that deadline from a raw identifier.
+ExpiresAt must use whole Unix seconds1…9223372036, and be future for a new change.
+The normalized UTC timestamp, complete Change and item bind the operation key.
+
+An accepted mutation atomically commits the revocation, nondecreasing expiry,
+new global control revision, deduplication result, clock watermark and audit
+outbox. Same-key retries return the safe original revision; actor/payload changes
+conflict. Raw issuer/sid/jti/key values appear only in the dedicated security
+table, not operation results or audit events: the latter contain action
+`user_revoked`, operation metadata and an object digest. The caller must likewise
+keep raw claims/identifiers out of Actor/Reason and logs. A full/broken audit queue,
+failed clock/row write or exhausted revision/capacity rolls back the entire change.
+Cleanup deletes at most4096 expired rows per new mutation. Live entries are never
+evicted or shortened. Pending audit acknowledgement never removes security state.
+
+`UserRevocations(ctx, UserRevocationQuery)` returns a storage-domain snapshot,
+not wire JSON. The HTTP adapter must supply ServiceID from a currently authorized
+mTLS service/grant/policy; a body/query-selected ID grants no access. Nil After
+requests Full; a delta requires the independently provisioned epoch. Entries and
+current control revision are read in one SQLite transaction. Issuer/session/key
+and exact jti-audience filtering apply together. Unrelated control changes can
+advance the boundary with an empty delta; they are not gaps. Repeated retention
+updates remain visible after their new revision. History consists of current
+live rows: expired omissions cannot affect a live claim when publisher retention
+is correct. Wrong epoch or a cursor ahead returns RequiresFull without a lease.
+A complete batch above MaxBatch returns ErrUnavailable and no partial result.
+
+Each successful snapshot persists a wall-clock watermark with WAL/FULL before
+returning a lease≤ObservedAt+30s. ObservedAt denotes a fresh authoritative local
+transaction, never a remote cache refresh timestamp. Rollback, missing/replaced
+DB/WAL/owner, bad config/state or failed watermark write deny freshness; owner
+connection acquisition respects context cancellation. The source does not monitor
+upstream issuer publication health or confirm logout delivery on the issuer's
+behalf. Remote ingestion/authorization and health remain required integrations.
+The HTTP adapter must additionally enforce the normative64 KiB codec bound and
+freshness at send time. No production endpoint, SDK scheduler, runtime user-check
+binding or active-flow revocation guarantee is supplied by these methods alone.
+
+Schema v5 `Upgrade` preserves all v1/v2/v3/v4 control history, including v4 registry
+snapshots. It always leaves the user source disabled. Passing enabled user-source
+configuration for a legacy upgrade is rejected, and subsequently changing config
+cannot enable the empty sentinel. A valid already provisioned v5 Upgrade is an
+idempotent no-op with matching configuration. Existing installations require the
+future explicit authenticated bootstrap/import before enabling this source.
