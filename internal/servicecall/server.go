@@ -216,6 +216,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		h.revocations.serve(w, req, peer, fields.Get("X-Outgate-Deployment-Grant-Id"))
 		return
 	}
+	if v1.MatchesPrefix("/outgate/session-revocations", path) {
+		revocationReject(w, req, http.StatusNotFound)
+		return
+	}
 	if v1.MatchesPrefix("/outgate/discovery", path) || v1.MatchesPrefix("/outgate/revocations", path) {
 		rejectRequest(w, req, http.StatusNotFound)
 		return

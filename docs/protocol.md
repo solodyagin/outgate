@@ -287,6 +287,13 @@ Store key: leg + verifier namespace + caller service + key_id + nonce. Atomic un
 Он не передаётся по control stream, не меняет minor/ALPN и не предоставляет
 credential revocation freshness. Codec не подтверждает authority/completeness.
 
+### 9.6. Issuer user-revocation ingestion HTTPS document
+
+Нормативный service-mTLS POST contract: [session-revocations](session-revocations.md),
+[schema](session-revocations.schema.json), golden corpus `tests/fixtures/session-revocations/v1`.
+Request/receipt/error codecs не подтверждают publisher scope, current credentials,
+UUID clock window, retention, CAS или durable commit; tunnel minor/ALPN не меняются.
+
 ## 10. Discovery, mount и transport metadata
 
 Логический helper SDK разрешает target+mount через service mTLS discovery API, строит публичный raw URI и подписывает ожидаемый route_revision. Endpoint/authorization/cache — ТЗ 3.22; discovery не ходит в target handler и не разрешает доступ сам по себе. Route revision mismatch — 409 до nonce reserve/dispatch, cache invalidation без automatic business retry.

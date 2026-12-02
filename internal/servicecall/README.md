@@ -50,3 +50,9 @@ policy и user state без повторного dispatch/nonce; shared gateway 
 replay/KeyHealth checks. При использовании низкоуровневого `OpenSQLiteServer` сначала
 вызовите `ShutdownServer`, затем закрывайте заимствованные stores: reset HTTP/2 stream
 не доказывает завершение handler/checker. См. [renewal, native expiry и ownership](security-renewal.md).
+
+
+Issuer ingress `/outgate/session-revocations` и его suffix/escaped namespace
+reserved404 до отдельного authenticated POST adapter. Нормативный
+[mutation contract](../../docs/session-revocations.md) и SDK codec не включают
+publisher authorization или durable mutation автоматически.
