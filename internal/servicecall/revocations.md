@@ -66,7 +66,11 @@ issuer filtering и operator recovery остаются по [controlstate](../co
 Upgrade legacy schema оставляет user source disabled; authenticated historical
 bootstrap/import/reconfiguration, issuer ingress, publisher health, YAML/launcher
 mapping, credential revocation profile и production Lookup/CheckUser/readiness
-wiring остаются отдельной работой. Gateway SDK pin содержит codec/SQLite, но не
-более новый пока локальный Synchronizer; integration tests используют реальный
-HTTPS response→pinned SDK codec→recipient SQLite→CheckUser. Это не production
-long-stream/platform/load acceptance.
+wiring остаются отдельной работой. Gateway SDK pin содержит опубликованный
+Synchronizer `10c0f2e`; integration tests вызывают настоящий Sync/Run против
+native endpoint с persisted recipient SQLite/CheckUser, без ручного Apply DTO.
+Проверяются initial/delta/heartbeat, failure→Full recovery, reopen, issuer/session/
+key revoke, epoch/cursor rollback и explicit grant rotation. Клиентский cancel/
+Shutdown завершает только его actual cleanup; server policy callback может ещё
+держать свой slot/borrowed source, и server Shutdown обязан дождаться его отдельно.
+Это не production long-stream/platform/load acceptance.

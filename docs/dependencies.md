@@ -1,6 +1,6 @@
 # Зависимости транспорта и хранилищ
 
-Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.4. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261202194331-97c47384d4be` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
+Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.4. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261202203010-10c0f2ede631` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
 
 Gateway compiled test inventory хранится в [docs/sbom.cdx.json](sbom.cdx.json) и сверяется `python3 -B tests/verify_sbom.py` из корня на Linux/Windows amd64. В нём закреплены compiled external modules по каждой ОС и Go stdlib; тексты лицензий MIT/BSD-3-Clause находятся в `third-party/`. Это отдельный inventory от transport/storage smoke module и будущего release binary. `go mod verify`, race/vet и vulnerability scan проверяют текущий граф; изменение SDK revision требует синхронного обновления обоих test inventories.
 
@@ -46,10 +46,18 @@ config и не меняет свой inventory. В текущей сессии `
 достижимого кода, не гарантия отсутствия всех ошибок parser/schema libraries.
 
 
-SDK pin обновлён на опубликованный `97c47384d4beb54edaea7715f2ff643ead8fda27`:
-user-revocation HTTPS codec, durable recipient revocation backend и signed incoming
-renewal входят в module graph. Gateway использует codec для explicit endpoint;
-сам pin не включает эти возможности в production launcher автоматически.
+SDK pin обновлён на опубликованный `10c0f2ede631936e5b2c276d1b94f62f538f45b6`:
+codec, durable recipient backend и bounded mTLS Synchronizer входят в module
+graph. Integration tests используют настоящий Synchronizer/Run и native gateway
+endpoint без ручного преобразования wire response в trusted Update. Проверяются
+Full/Delta/heartbeat, policy failure→Full recovery, revoke, epoch/cursor rollback,
+clean reopen и явная ротация отозванного grant. При отмене HTTP клиентский cleanup
+и серверный blocked policy callback остаются независимыми owners: store/slot
+освобождаются только после своего actual cleanup.
+
 Private SQL schema gateway остаётсяv5; tunnel wire/schema/fixtures не менялись.
 Оба test inventories обновлены вместе с SDK checksum, local replace отсутствует.
-Более новый локальный SDK Synchronizer `10c0f2e` не входит в этот pin.
+Остальные dependencies и root SDK license не меняются. Наличие SDK в graph не
+включает scheduler/production authority автоматически. Issuer ingress, legacy
+bootstrap/import, credential sync и launcher wiring остаются отдельной работой;
+эти tests не заменяют signed long-stream acceptance после real replay barrier.
