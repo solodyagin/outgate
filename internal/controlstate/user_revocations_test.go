@@ -475,8 +475,12 @@ func TestUserRevocationSnapshotClockWriteFailureAndFileLoss(t *testing.T) {
 			case "clock-write":
 				_, err = s.db.ExecContext(t.Context(), `CREATE TRIGGER fail_snapshot_clock BEFORE UPDATE ON user_revocation_state BEGIN SELECT RAISE(FAIL,'injected'); END;`)
 			case "missing-wal":
+				// Release idle SQLite handles, not the live pool/store: Windows
+				// rejects removal/rename while the driver owns those handles.
+				s.db.SetMaxIdleConns(0)
 				err = os.Remove(c.Path + "-wal")
 			case "replaced-db":
+				s.db.SetMaxIdleConns(0)
 				err = os.Rename(c.Path, c.Path+".old")
 				must(t, err)
 				err = os.WriteFile(c.Path, []byte("replacement"), 0600)
@@ -523,5 +527,19 @@ func TestUserRevocationCleanupWorkIsBounded(t *testing.T) {
 	}
 	if snap := userSnapshot(t, s, "a", nil); len(snap.Items) != 1 {
 		t.Fatal("expired rows escaped into snapshot")
+	}
+}
+
+func TestUserRevocationSnapshotSurvivesIdleConnectionRetirement(t *testing.T) {
+	s := fixture(t, userConfig(t))
+	_, err := s.RevokeUser(t.Context(), userChange(t, 1, "publisher-a"), userItem("sid", issuerA, "session"))
+	must(t, err)
+	s.db.SetMaxIdleConns(0)
+	if s.db.Stats().OpenConnections != 0 {
+		t.Fatal("idle driver connection retained")
+	}
+	snapshot := userSnapshot(t, s, "a", nil)
+	if snapshot.Revision != 2 || len(snapshot.Items) != 1 {
+		t.Fatal("retiring SQL handles closed the authority")
 	}
 }

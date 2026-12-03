@@ -35,7 +35,7 @@ jobs:
         env:
           GOWORK: 'off'
       - run: python -B tests/verify_sbom.py
-      - run: go test ./...
+      - run: python tests/run_go_tests.py ./...
         env:
           GOWORK: 'off'
       - run: go vet ./...
@@ -55,6 +55,6 @@ jobs:
       - run: python -B verify_sbom.py
         working-directory: tests/dependencies
       - if: runner.os == 'Linux'
-        run: go test -race ./...
+        run: python tests/run_go_tests.py -race ./...
         env:
           GOWORK: 'off'
