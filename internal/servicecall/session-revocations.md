@@ -45,3 +45,23 @@ Actual issuer/profile/retirement/health providers, launcher configuration, an SD
 publisher HTTP client, historical bootstrap/import and credential sync≤2s remain
 separate work. Explicit adapter availability is not production acceptance or proof
 of active user-stream termination.
+
+## Integration evidence
+
+Native mTLS HTTP/1.1 and HTTP/2 tests publish sid, jti and issuer_key through POST,
+read the publisher's separately authorized own-scope GET cursor, synchronize via
+the actual pinned SDK Synchronizer and check the recipient SQLite CheckUser.
+They cover unrelated identity isolation, original-receipt retry, recipient reopen
+and network Full recovery. Read/write policies are independently enforced. A
+revoked grant cannot recover a committed result; a fresh grant for the same actor
+can recover its original receipt without replacing the key or CAS payload.
+
+Lifecycle tests block issuer authority through native timeout, retain the active
+slot, verify a sibling GET still works on the same HTTP/2 connection, and require
+ShutdownServer to wait for actual callback cleanup. Late callback return cannot
+commit an expired command. Separate tests check all three rate gates, safe runtime
+capacity/readiness failures with the issuer deadline, verified SPIFFE identity
+and immediate HTTP/1 rejection of an oversized unread upload without drain.
+These checks do not claim native Windows runtime, power-loss, load/FD acceptance,
+active user-stream closure, production issuer health or a shared signed QUIC
+long-stream run after the real replay recovery barrier.
