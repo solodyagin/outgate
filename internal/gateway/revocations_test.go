@@ -27,3 +27,18 @@ func TestRevocationEndpointUsesOnlyOwnedControlStore(t *testing.T) {
 		t.Fatal("endpoint implicitly enabled")
 	}
 }
+
+func TestSessionRevocationEndpointUsesOnlyOwnedControlStore(t *testing.T) {
+	store := &controlstate.Store{}
+	original := servicecall.Config{SessionRevocations: &servicecall.SessionRevocationConfig{MaxActive: 4}}
+	bound, err := bindRevocationStore(original, store)
+	if err != nil || bound.SessionRevocations.Store != store || original.SessionRevocations.Store != nil || bound.SessionRevocations == original.SessionRevocations {
+		t.Fatal("publisher store ownership", err)
+	}
+	if _, err := bindRevocationStore(bound, store); !errors.Is(err, servicecall.ErrConfig) {
+		t.Fatal("prebound publisher store", err)
+	}
+	if _, err := bindRevocationStore(original, nil); !errors.Is(err, servicecall.ErrConfig) {
+		t.Fatal("missing owned publisher store", err)
+	}
+}

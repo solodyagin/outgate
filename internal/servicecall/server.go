@@ -57,7 +57,8 @@ type Replay interface {
 }
 
 type Config struct {
-	Revocations *RevocationConfig // explicit authenticated user snapshot endpoint; nil keeps404
+	SessionRevocations *SessionRevocationConfig // explicit issuer POST; nil keeps404
+	Revocations        *RevocationConfig        // explicit authenticated user snapshot endpoint; nil keeps404
 	// Requests optionally shares owned-exchange total/per-target reservations.
 	// Nil leaves this boundary unconfigured; connection and runtime caps still apply.
 	Requests *resourcebudget.RequestBudget
@@ -102,11 +103,12 @@ type Config struct {
 type ingressConnectionKey struct{}
 
 type handler struct {
-	config      Config
-	verifier    *delivery.Verifier
-	signer      *httpsig.Profile
-	authorities map[string]struct{}
-	revocations *revocationEndpoint
+	config       Config
+	verifier     *delivery.Verifier
+	signer       *httpsig.Profile
+	authorities  map[string]struct{}
+	revocations  *revocationEndpoint
+	publications *sessionRevocationEndpoint
 }
 
 // NewServer prepares the dedicated mTLS listener. The runtime owns listener
@@ -115,6 +117,10 @@ type handler struct {
 // stores when renewal is enabled.
 func NewServer(config Config) (*http.Server, error) {
 	revocations, err := newRevocationEndpoint(config.Revocations)
+	if err != nil {
+		return nil, err
+	}
+	publications, err := newSessionRevocationEndpoint(config.SessionRevocations, config.TrustDomain)
 	if err != nil {
 		return nil, err
 	}
@@ -173,20 +179,24 @@ func NewServer(config Config) (*http.Server, error) {
 	}
 	var owners *handlerOwners
 	var connContext func(context.Context, net.Conn) context.Context
-	if config.Renewal != nil || revocations != nil {
+	if config.Renewal != nil || revocations != nil || publications != nil {
 		owners = newHandlerOwners()
 		connContext = func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, ingressConnectionKey{}, conn)
 		}
 	}
+	headerTimeout := 5 * time.Second
+	if publications != nil {
+		headerTimeout = min(headerTimeout, publications.timeout)
+	}
 	return &http.Server{
 		ConnContext: connContext,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
 			ClientCAs: config.ClientRoots.Clone(), Certificates: []tls.Certificate{config.Certificate}},
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: headerTimeout,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    32768,
-		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities, revocations: revocations}, bucket: bucket, policy: policy, owners: owners},
+		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities, revocations: revocations, publications: publications}, bucket: bucket, policy: policy, owners: owners, publications: publications != nil, publicationTimeout: headerTimeout},
 	}, nil
 }
 
@@ -194,11 +204,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	peer, ok := verifiedPeer(req.TLS, h.config.TrustDomain, now)
 	if !ok {
+		if h.publications != nil && canonicalSessionPath(req) {
+			sessionError(w, req, 401, "unauthenticated")
+			return
+		}
 		rejectRequest(w, req, http.StatusUnauthorized)
 		return
 	}
 	if _, allowed := h.authorities[req.Host]; !allowed {
 		rejectRequest(w, req, http.StatusMisdirectedRequest)
+		return
+	}
+	if h.publications != nil && canonicalSessionPath(req) {
+		h.publications.serve(w, req, peer)
 		return
 	}
 	meta, fields, err := requestMetadata(req)
@@ -518,4 +536,8 @@ func reject(w http.ResponseWriter, status int) {
 		w.Header().Set("X-Outgate-Error-Code", "route_revision_conflict")
 	}
 	http.Error(w, http.StatusText(status), status)
+}
+
+func canonicalSessionPath(r *http.Request) bool {
+	return r.URL != nil && r.URL.Path == sessionRevocationPath && r.URL.RawPath == ""
 }

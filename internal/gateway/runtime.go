@@ -90,7 +90,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	if config.MaxRequests < 1 || config.MaxRequests > 1000000 || config.KeyHealth == nil ||
 		config.Connections.MaxConnections < 1 || config.Connections.ConnectionsPerIP < 1 || config.Connections.ConnectionsPerIP > config.Connections.MaxConnections ||
 		len(s.Certificate.Certificate) != 0 || s.Certificate.PrivateKey != nil || s.ClientRoots != nil || s.TrustDomain != "" ||
-		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || s.RenewSecurity != nil || config.State.Store != nil || s.Revocations != nil && s.Revocations.Store != nil {
+		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || s.RenewSecurity != nil || config.State.Store != nil || s.Revocations != nil && s.Revocations.Store != nil || s.SessionRevocations != nil && s.SessionRevocations.Store != nil {
 		return nil, servicecall.ErrConfig
 	}
 	active, err := activeRecipientKeys(config)
@@ -273,13 +273,13 @@ func (r *Runtime) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	if !r.started || r.stopping {
 		r.mu.Unlock()
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		servicecall.RejectRuntime(w, req, http.StatusServiceUnavailable)
 		return
 	}
 	if r.active >= r.maxRequests {
 		w.Header().Set("Retry-After", "1")
 		r.mu.Unlock()
-		http.Error(w, "busy", http.StatusTooManyRequests)
+		servicecall.RejectRuntime(w, req, http.StatusTooManyRequests)
 		return
 	}
 	r.active++
@@ -287,7 +287,7 @@ func (r *Runtime) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); r.active--; r.mu.Unlock(); r.handlers.Done() }()
 	if err := r.ready(req.Context()); err != nil {
-		http.Error(w, "unavailable", servicecall.RequestStatus(req.Context(), http.StatusServiceUnavailable))
+		servicecall.RejectRuntime(w, req, http.StatusServiceUnavailable)
 		return
 	}
 	r.handler.ServeHTTP(w, req)
@@ -513,14 +513,21 @@ func (l *servingListener) Accept() (net.Conn, error) {
 // Revocation reads share the runtime's owned control state and handler shutdown.
 // A caller cannot inject another borrowed database into this endpoint.
 func bindRevocationStore(config servicecall.Config, store *controlstate.Store) (servicecall.Config, error) {
-	if config.Revocations == nil {
-		return config, nil
+	if config.Revocations != nil {
+		if config.Revocations.Store != nil || store == nil {
+			return servicecall.Config{}, servicecall.ErrConfig
+		}
+		owned := *config.Revocations
+		owned.Store = store
+		config.Revocations = &owned
 	}
-	if config.Revocations.Store != nil || store == nil {
-		return servicecall.Config{}, servicecall.ErrConfig
+	if config.SessionRevocations != nil {
+		if config.SessionRevocations.Store != nil || store == nil {
+			return servicecall.Config{}, servicecall.ErrConfig
+		}
+		owned := *config.SessionRevocations
+		owned.Store = store
+		config.SessionRevocations = &owned
 	}
-	owned := *config.Revocations
-	owned.Store = store
-	config.Revocations = &owned
 	return config, nil
 }

@@ -231,10 +231,12 @@ returning success; an ambiguous late commit must use the same operation on retry
 Publication audit action `user_published` contains digests for actor and reason,
 no raw item, grant or user identifiers. Trusted `RevokeUser` remains separate.
 
-This boundary does not enable POST: the service namespace remains reserved404.
-A future adapter must use the pinned strict SDK wire codec, validate the single
-UUIDv7 header/window and bounded body/headers, map safe errors, impose native I/O
-and rate/owned concurrency bounds, and join handlers before closing the store.
+This boundary alone does not enable POST. The explicit service listener
+`SessionRevocations` configuration installs the adapter using the pinned strict
+SDK wire codec, single UUIDv7 header/window, bounded body/headers, safe errors
+and native I/O/rate/owned concurrency bounds. See
+[issuer ingestion](../servicecall/session-revocations.md). Owners must join
+handlers before closing the store.
 Actual issuer policy/profile providers and source-to-network ingestion acceptance
 remain separate integrations. No schema, dependency or SDK pin changes are needed
 for this storage boundary.

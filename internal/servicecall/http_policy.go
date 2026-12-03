@@ -83,26 +83,49 @@ var (
 )
 
 type ingressHandler struct {
-	next   http.Handler
-	bucket *requestBucket
-	policy HTTPPolicy
-	owners *handlerOwners
+	next               http.Handler
+	bucket             *requestBucket
+	policy             HTTPPolicy
+	owners             *handlerOwners
+	publications       bool
+	publicationTimeout time.Duration
 }
 
 func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL != nil && (r.URL.Path == "/outgate/revocations" || strings.HasPrefix(r.URL.Path, "/outgate/revocations/") || r.URL.Path == "/outgate/session-revocations" || strings.HasPrefix(r.URL.Path, "/outgate/session-revocations/")) {
 		w.Header().Set("Cache-Control", "no-store")
 	}
+	rejectIngress := func(status int, code string) {
+		if h.publications && canonicalSessionPath(r) {
+			sessionError(w, r, status, code)
+		} else {
+			reject(w, status)
+		}
+	}
 	if h.owners != nil {
 		if !h.owners.begin() {
-			reject(w, http.StatusServiceUnavailable)
+			rejectIngress(http.StatusServiceUnavailable, "unavailable")
 			return
 		}
 		defer h.owners.end()
 	}
 	if !h.bucket.take(time.Now()) {
-		reject(w, http.StatusTooManyRequests)
+		rejectIngress(http.StatusTooManyRequests, "rate_limited")
 		return
+	}
+	if h.policy.RequestTimeout > 0 {
+		ctx, cancel := context.WithTimeoutCause(r.Context(), h.policy.RequestTimeout, errRequestTimeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
+	if h.publications && canonicalSessionPath(r) {
+		var cleanup func()
+		var ok bool
+		r, cleanup, ok = sessionIngress(w, r, h.publicationTimeout)
+		if !ok {
+			return
+		}
+		defer cleanup()
 	}
 	if h.policy.MaxRequestBodyBytes > 0 && r.ContentLength > h.policy.MaxRequestBodyBytes {
 		// Do not let net/http drain a slow unread HTTP/1 body before the 413.
@@ -110,13 +133,8 @@ func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor == 1 {
 			w.Header().Set("Connection", "close")
 		}
-		reject(w, http.StatusRequestEntityTooLarge)
+		rejectIngress(http.StatusRequestEntityTooLarge, "body_too_large")
 		return
-	}
-	if h.policy.RequestTimeout > 0 {
-		ctx, cancel := context.WithTimeoutCause(r.Context(), h.policy.RequestTimeout, errRequestTimeout)
-		defer cancel()
-		r = r.WithContext(ctx)
 	}
 	h.next.ServeHTTP(w, r)
 }
@@ -126,7 +144,7 @@ func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Arbitrary handlers (including lifecycle-test handlers) are wrapped normally.
 func ComposeRuntimeHandler(h http.Handler, wrap func(http.Handler) http.Handler) http.Handler {
 	if ingress, ok := h.(*ingressHandler); ok {
-		return &ingressHandler{next: wrap(ingress.next), bucket: ingress.bucket, policy: ingress.policy, owners: ingress.owners}
+		return &ingressHandler{next: wrap(ingress.next), bucket: ingress.bucket, policy: ingress.policy, owners: ingress.owners, publications: ingress.publications, publicationTimeout: ingress.publicationTimeout}
 	}
 	return wrap(h)
 }
