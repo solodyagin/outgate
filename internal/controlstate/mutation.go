@@ -21,6 +21,17 @@ func (s *Store) securityMutation(ctx context.Context, c Change, action string, r
 // A guard runs inside the same transaction before operation deduplication.
 // This keeps current authorization/source fences mandatory even for retries.
 func (s *Store) securityMutationGuarded(ctx context.Context, c Change, action string, request any, guard func(*sql.Tx, time.Time) error, apply func(*sql.Tx, uint64, time.Time) ([]byte, Target, error)) ([]byte, bool, error) {
+	return s.securityMutationWithPolicy(ctx, c, action, request, guard, apply, mutationPolicy{})
+}
+
+// Private policy hooks keep network publisher requirements out of trusted Admin APIs.
+type mutationPolicy struct {
+	final            func() error // before returning a retry and immediately before commit
+	privateAudit     bool
+	revisionConflict error
+}
+
+func (s *Store) securityMutationWithPolicy(ctx context.Context, c Change, action string, request any, guard func(*sql.Tx, time.Time) error, apply func(*sql.Tx, uint64, time.Time) ([]byte, Target, error), policy mutationPolicy) ([]byte, bool, error) {
 	now := time.Now().UTC()
 	if !c.valid(now) {
 		return nil, false, ErrConfig
@@ -67,12 +78,20 @@ func (s *Store) securityMutationGuarded(ctx context.Context, c Change, action st
 		if err := s.checkFiles(); err != nil {
 			return nil, false, err
 		}
+		if policy.final != nil {
+			if err := policy.final(); err != nil {
+				return nil, false, err
+			}
+		}
 		return result, false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, false, ErrUnavailable
 	}
 	if c.ExpectedRevision != revision {
+		if policy.revisionConflict != nil {
+			return nil, false, policy.revisionConflict
+		}
 		return nil, false, ErrConflict
 	}
 	if revision == math.MaxUint64 {
@@ -86,7 +105,12 @@ func (s *Store) securityMutationGuarded(ctx context.Context, c Change, action st
 		return nil, false, ErrConfig
 	}
 	next := strconv.FormatUint(revision+1, 10)
-	event, err := json.Marshal(Event{OperationID: c.OperationID, Actor: c.Actor, Revision: next, Target: target, Reason: c.Reason, Action: action, OccurredAt: now, ObjectDigest: fmtDigest(fingerprint)})
+	auditActor, auditReason := c.Actor, c.Reason
+	if policy.privateAudit {
+		auditActor = fmtDigest(sha256.Sum256([]byte(c.Actor)))
+		auditReason = fmtDigest(sha256.Sum256([]byte(c.Reason)))
+	}
+	event, err := json.Marshal(Event{OperationID: c.OperationID, Actor: auditActor, Revision: next, Target: target, Reason: auditReason, Action: action, OccurredAt: now, ObjectDigest: fmtDigest(fingerprint)})
 	if err != nil || len(event) > 4096 {
 		return nil, false, ErrConfig
 	}
@@ -112,6 +136,11 @@ func (s *Store) securityMutationGuarded(ctx context.Context, c Change, action st
 	}
 	if err := s.checkFiles(); err != nil {
 		return nil, false, err
+	}
+	if policy.final != nil {
+		if err := policy.final(); err != nil {
+			return nil, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, ErrUnavailable

@@ -166,45 +166,7 @@ func (s *Store) RevokeUser(ctx context.Context, c Change, item UserRevocation) (
 	data, _, err := s.securityMutationGuarded(ctx, c, userRevocationAction, request,
 		func(tx *sql.Tx, now time.Time) error { return s.userRevocationState(ctx, tx, now) },
 		func(tx *sql.Tx, next uint64, now time.Time) ([]byte, Target, error) {
-			if !item.ExpiresAt.After(now) {
-				return nil, Target{}, ErrConfig
-			}
-			// Cleanup work is bounded independently from the number of expired rows.
-			if _, err := tx.ExecContext(ctx, "DELETE FROM user_revocations WHERE rowid IN (SELECT rowid FROM user_revocations WHERE expires_sec<=? LIMIT 4096)", now.Unix()); err != nil {
-				return nil, Target{}, ErrUnavailable
-			}
-			var count int
-			if tx.QueryRowContext(ctx, "SELECT count(*) FROM user_revocations").Scan(&count) != nil {
-				return nil, Target{}, ErrUnavailable
-			}
-			var old int64
-			var oldRecipient, oldRevision string
-			err := tx.QueryRowContext(ctx, "SELECT expires_sec,CASE WHEN length(recipient)<=64 THEN recipient ELSE NULL END,CASE WHEN length(revision)<=20 THEN revision ELSE NULL END FROM user_revocations WHERE kind=? AND issuer=? AND value=?", item.Kind, item.Issuer, item.Value).Scan(&old, &oldRecipient, &oldRevision)
-			if err == nil {
-				previous, parseErr := strconv.ParseUint(oldRevision, 10, 64)
-				if parseErr != nil || previous == 0 || previous >= next || strconv.FormatUint(previous, 10) != oldRevision {
-					return nil, Target{}, ErrUnavailable
-				}
-				if oldRecipient != item.RecipientService {
-					return nil, Target{}, ErrConflict
-				}
-			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, Target{}, ErrUnavailable
-			}
-			if errors.Is(err, sql.ErrNoRows) && count >= cfg.Capacity {
-				return nil, Target{}, ErrUnavailable
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO user_revocations VALUES(?,?,?,?,?,?) ON CONFLICT(kind,issuer,value) DO UPDATE SET expires_sec=max(expires_sec,excluded.expires_sec),revision=excluded.revision`, item.Kind, item.Issuer, item.Value, item.ExpiresAt.Unix(), strconv.FormatUint(next, 10), item.RecipientService); err != nil {
-				return nil, Target{}, ErrUnavailable
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE user_revocation_state SET clock_ns=? WHERE id=1", now.UnixNano()); err != nil {
-				return nil, Target{}, ErrUnavailable
-			}
-			encoded, err := json.Marshal(struct {
-				Revision uint64 `json:"revision,string"`
-			}{next})
-			return encoded, Target{}, err
+			return s.applyUserRevocation(ctx, tx, next, now, item)
 		})
 	if err != nil {
 		return 0, err
@@ -216,6 +178,50 @@ func (s *Store) RevokeUser(ctx context.Context, c Change, item UserRevocation) (
 		return 0, ErrUnavailable
 	}
 	return result.Revision, nil
+}
+
+// applyUserRevocation runs only for a new operation in its owning transaction.
+func (s *Store) applyUserRevocation(ctx context.Context, tx *sql.Tx, next uint64, now time.Time, item UserRevocation) ([]byte, Target, error) {
+	cfg := s.config.UserRevocations
+	if !item.ExpiresAt.After(now) {
+		return nil, Target{}, ErrConfig
+	}
+	// Cleanup work is bounded independently from the number of expired rows.
+	if _, err := tx.ExecContext(ctx, "DELETE FROM user_revocations WHERE rowid IN (SELECT rowid FROM user_revocations WHERE expires_sec<=? LIMIT 4096)", now.Unix()); err != nil {
+		return nil, Target{}, ErrUnavailable
+	}
+	var count int
+	if tx.QueryRowContext(ctx, "SELECT count(*) FROM user_revocations").Scan(&count) != nil {
+		return nil, Target{}, ErrUnavailable
+	}
+	var old int64
+	var oldRecipient, oldRevision string
+	err := tx.QueryRowContext(ctx, "SELECT expires_sec,CASE WHEN length(recipient)<=64 THEN recipient ELSE NULL END,CASE WHEN length(revision)<=20 THEN revision ELSE NULL END FROM user_revocations WHERE kind=? AND issuer=? AND value=?", item.Kind, item.Issuer, item.Value).Scan(&old, &oldRecipient, &oldRevision)
+	if err == nil {
+		previous, parseErr := strconv.ParseUint(oldRevision, 10, 64)
+		if parseErr != nil || previous == 0 || previous >= next || strconv.FormatUint(previous, 10) != oldRevision {
+			return nil, Target{}, ErrUnavailable
+		}
+		if oldRecipient != item.RecipientService {
+			return nil, Target{}, ErrConflict
+		}
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, Target{}, ErrUnavailable
+	}
+	if errors.Is(err, sql.ErrNoRows) && count >= cfg.Capacity {
+		return nil, Target{}, ErrUnavailable
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO user_revocations VALUES(?,?,?,?,?,?) ON CONFLICT(kind,issuer,value) DO UPDATE SET expires_sec=max(expires_sec,excluded.expires_sec),revision=excluded.revision`, item.Kind, item.Issuer, item.Value, item.ExpiresAt.Unix(), strconv.FormatUint(next, 10), item.RecipientService); err != nil {
+		return nil, Target{}, ErrUnavailable
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE user_revocation_state SET clock_ns=? WHERE id=1", now.UnixNano()); err != nil {
+		return nil, Target{}, ErrUnavailable
+	}
+	encoded, err := json.Marshal(struct {
+		Revision uint64 `json:"revision,string"`
+	}{next})
+	return encoded, Target{}, err
 }
 
 func validUserRevocation(e UserRevocation) bool {

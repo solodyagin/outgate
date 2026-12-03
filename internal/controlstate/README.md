@@ -193,3 +193,48 @@ configuration for a legacy upgrade is rejected, and subsequently changing config
 cannot enable the empty sentinel. A valid already provisioned v5 Upgrade is an
 idempotent no-op with matching configuration. Existing installations require the
 future explicit authenticated bootstrap/import before enabling this source.
+
+### Authenticated issuer publication boundary
+
+`NewUserPublisher(UserPublisherConfig)` installs a borrowed Store, fixed SPIFFE
+trust domain and a required current `Authorize` authority. `Publish` accepts
+actual verified TLS connection state, a public grant ID and a storage-domain
+`UserPublication`; there are no caller-selected actor, certificate or permission
+fields. It derives service/instance/SPKI/serial with `peeridentity.Read`, checks
+the current public grant and calls the installed authority for the exact peer,
+grant and item on every invocation, including committed retries. The authority
+must check exact issuer scope, session-revoke permission, additional key-revoke
+permission, and issuer profile/retirement health; failure denies publication.
+It must honor context and avoid logging the item. Missing/overlong/expired leases
+fail closed. The total storage call has a five-second upper bound, tightened by
+the caller, certificate, grant and policy deadlines; late cooperative callbacks
+keep their caller ownership until they return.
+
+Inside the mutation transaction, current grant binding/revocations/generation,
+source configuration and monotonic clock are checked again before deduplication.
+The independently configured epoch must equal the command epoch even on retry.
+The fingerprint includes stable authenticated service actor, endpoint action,
+complete normalized item, epoch, CAS and reason, while excluding transient
+credentials and policy leases. An exact authorized retry returns its original
+operation/epoch/revision receipt after expiry or later control mutations.
+`ErrRevisionConflict` means no committed key existed and CAS failed; `ErrOperationConflict`
+means operation/payload conflict (including attempts to rebind an issuer/jti).
+`ErrEpochMismatch` requires operator recovery. No error contains stored input.
+
+For new operations, the trusted policy supplies absolute `RetainUntil` covering
+all affected claims/sessions plus skew, and permanent retirement for issuer_key.
+A missing retention proof is unavailable; an insufficient request expiry or
+unretired signing key is invalid. Retention never decreases. The transaction
+commits row, revision, safe receipt, clock and audit atomically. Policy/context/
+certificate/grant deadlines are checked immediately before commit and before
+returning success; an ambiguous late commit must use the same operation on retry.
+Publication audit action `user_published` contains digests for actor and reason,
+no raw item, grant or user identifiers. Trusted `RevokeUser` remains separate.
+
+This boundary does not enable POST: the service namespace remains reserved404.
+A future adapter must use the pinned strict SDK wire codec, validate the single
+UUIDv7 header/window and bounded body/headers, map safe errors, impose native I/O
+and rate/owned concurrency bounds, and join handlers before closing the store.
+Actual issuer policy/profile providers and source-to-network ingestion acceptance
+remain separate integrations. No schema, dependency or SDK pin changes are needed
+for this storage boundary.
