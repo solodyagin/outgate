@@ -41,9 +41,9 @@ failures use `RejectRuntime` for safe issuer error documents. Call ShutdownServe
 (or the owning runtime Shutdown) before closing borrowed stores; a shutdown
 timeout keeps live owners/stores and permits a later shutdown attempt.
 
-Actual issuer/profile/retirement/health providers, launcher configuration, an SDK
-publisher HTTP client, historical bootstrap/import and credential sync≤2s remain
-separate work. Explicit adapter availability is not production acceptance or proof
+Actual issuer/profile/retirement/health providers, launcher configuration,
+historical bootstrap/import and credential sync≤2s remain separate work. The
+pinned SDK provides the explicit bounded Publisher HTTP client. Explicit adapter availability is not production acceptance or proof
 of active user-stream termination.
 
 ## Integration evidence
@@ -65,3 +65,17 @@ and immediate HTTP/1 rejection of an oversized unread upload without drain.
 These checks do not claim native Windows runtime, power-loss, load/FD acceptance,
 active user-stream closure, production issuer health or a shared signed QUIC
 long-stream run after the real replay recovery barrier.
+
+
+Pinned SDK Publisher integration uses actual NewPublisher/Publish/Shutdown,
+not a replacement HTTP client or local module override. For sid/jti/issuer_key it
+publishes through this endpoint, reads a separately authorized own-scope GET CAS
+and synchronizes into recipient SQLite CheckUser. Safe revision_conflict allows
+an explicitly initiated command after refresh; operation_conflict and current
+authority failures remain distinct. A test closes the real HTTP/1 connection only
+after the source committed, verifies ErrPublicationUncertain and exactly one POST,
+then explicitly repeats the saved key/body to recover the original receipt without
+another mutation/audit. Exact retry also succeeds after the original item expiry
+and after a revoked grant is replaced for the same stable service actor. An expired
+new mutation and a retry using the revoked grant are rejected. Test authority
+callbacks are explicit; production issuer/profile/health integrations remain open.

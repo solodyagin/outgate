@@ -32,6 +32,7 @@ type revocationFixture struct {
 	checks  atomic.Int32
 	allowed atomic.Bool
 	observe func(*http.Request)
+	wrap    func(http.Handler) http.Handler
 }
 
 func newRevocationFixture(t *testing.T, modify func(*controlstate.Config)) *revocationFixture {
@@ -84,6 +85,9 @@ func (f *revocationFixture) server(t *testing.T, h2 bool) (string, *http.Client,
 		})
 	}
 
+	if f.wrap != nil {
+		server.Handler = ComposeRuntimeHandler(server.Handler, f.wrap)
+	}
 	done := make(chan error, 1)
 	go func() { done <- server.ServeTLS(listener, "", "") }()
 	transport := &http.Transport{TLSClientConfig: f.f.clientTLS.Clone(), DisableKeepAlives: !h2, ForceAttemptHTTP2: h2}
