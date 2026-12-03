@@ -116,6 +116,9 @@ type handler struct {
 // Preserve Handler/ConnContext and use ShutdownServer before closing borrowed
 // stores when renewal is enabled.
 func NewServer(config Config) (*http.Server, error) {
+	if config.SessionRevocations != nil && config.SessionRevocations.Authority != nil && config.Revocations != nil && config.Revocations.PublicationHealth != config.SessionRevocations.Authority {
+		return nil, ErrConfig
+	}
 	revocations, err := newRevocationEndpoint(config.Revocations)
 	if err != nil {
 		return nil, err

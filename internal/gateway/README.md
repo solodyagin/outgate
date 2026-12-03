@@ -154,3 +154,9 @@ Store=nil, runtime привязывает свой pointer без изменен
 callback и timeout задаются явно по [endpoint contract](../servicecall/revocations.md).
 Shared readiness/MaxRequests/connection budgets и handler/store shutdown guard
 сохраняются; endpoint не обходит replay recovery barrier общего runtime.
+
+When an explicit issuer publication authority is installed, its HealthAll joins
+KeyHealth and prior AdditionalSecurity using the earliest valid lease. The same
+authority must guard filtered user-revocation GET freshness when POST is enabled.
+See [issuer authority](../controlstate/issuer-authority.md); the runtime does not
+invent upstream issuer metadata or persistence.

@@ -25,6 +25,7 @@ const sessionRevocationPath = "/outgate/session-revocations"
 // A shared SQLite runtime installs its own Store; subordinate overrides fail.
 type SessionRevocationConfig struct {
 	Store      *controlstate.Store
+	Authority  *controlstate.IssuerPublicationAuthority // mutually exclusive with custom Authorize
 	Authorize  func(context.Context, Peer, controlstate.GrantRecord, controlstate.UserRevocation) (controlstate.PublisherPolicy, error)
 	GlobalRate GlobalRate
 	Callers    map[string]CallerLimit
@@ -54,7 +55,14 @@ func newSessionRevocationEndpoint(c *SessionRevocationConfig, domain string) (*s
 	if timeout <= 0 || timeout > 2*time.Second {
 		return nil, ErrConfig
 	}
-	publisher, err := controlstate.NewUserPublisher(controlstate.UserPublisherConfig{Store: c.Store, TrustDomain: domain, Authorize: c.Authorize})
+	authorize := c.Authorize
+	if c.Authority != nil {
+		if authorize != nil || !c.Authority.Configured() {
+			return nil, ErrConfig
+		}
+		authorize = c.Authority.Authorize
+	}
+	publisher, err := controlstate.NewUserPublisher(controlstate.UserPublisherConfig{Store: c.Store, TrustDomain: domain, Authorize: authorize})
 	if err != nil {
 		return nil, ErrConfig
 	}

@@ -79,3 +79,13 @@ another mutation/audit. Exact retry also succeeds after the original item expiry
 and after a revoked grant is replaced for the same stable service actor. An expired
 new mutation and a retry using the revoked grant are rejected. Test authority
 callbacks are explicit; production issuer/profile/health integrations remain open.
+
+For the concrete typed profile/retirement/health engine, install
+`SessionRevocations.Authority` and the same `Revocations.PublicationHealth` pointer
+for filtered reads. It is mutually exclusive with custom publisher Authorize.
+[Issuer authority](../controlstate/issuer-authority.md) checks independent metadata
+fences and trusted upper expiry bounds. No failed ingestion dependency can renew
+a recipient GET heartbeat; a fresh Full is required by Synchronizer after failure.
+The shared gateway also adds HealthAll to its readiness/security dependency chain.
+The authenticated upstream metadata adapter and durable issuer control authority
+remain required installation integrations.

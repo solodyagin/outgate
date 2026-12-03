@@ -24,26 +24,31 @@ import (
 // Configured source recipient/issuer scope is independently enforced by Store.
 // Stores are borrowed: call ShutdownServer and join handlers before closing them.
 type RevocationConfig struct {
-	Store      *controlstate.Store
-	Authorize  func(context.Context, Peer, controlstate.GrantRecord) (time.Time, error)
-	GlobalRate GlobalRate
-	Callers    map[string]CallerLimit
-	MaxActive  int
-	Timeout    time.Duration // default2s; only tightening is allowed
+	Store             *controlstate.Store
+	PublicationHealth *controlstate.IssuerPublicationAuthority // current issuer ingestion health for recipient filter
+	Authorize         func(context.Context, Peer, controlstate.GrantRecord) (time.Time, error)
+	GlobalRate        GlobalRate
+	Callers           map[string]CallerLimit
+	MaxActive         int
+	Timeout           time.Duration // default2s; only tightening is allowed
 }
 
 type revocationEndpoint struct {
-	store     *controlstate.Store
-	authorize func(context.Context, Peer, controlstate.GrantRecord) (time.Time, error)
-	global    *requestBucket
-	callers   map[string]*requestBucket
-	slots     chan struct{}
-	timeout   time.Duration
+	store             *controlstate.Store
+	publicationHealth *controlstate.IssuerPublicationAuthority
+	authorize         func(context.Context, Peer, controlstate.GrantRecord) (time.Time, error)
+	global            *requestBucket
+	callers           map[string]*requestBucket
+	slots             chan struct{}
+	timeout           time.Duration
 }
 
 func newRevocationEndpoint(c *RevocationConfig) (*revocationEndpoint, error) {
 	if c == nil {
 		return nil, nil
+	}
+	if c.PublicationHealth != nil && !c.PublicationHealth.Configured() {
+		return nil, ErrConfig
 	}
 	if c.Store == nil || c.Authorize == nil || len(c.Callers) < 1 || len(c.Callers) > 256 || c.MaxActive < 1 || c.MaxActive > 1000 || c.GlobalRate == (GlobalRate{}) {
 		return nil, ErrConfig
@@ -59,7 +64,7 @@ func newRevocationEndpoint(c *RevocationConfig) (*revocationEndpoint, error) {
 	if err != nil {
 		return nil, ErrConfig
 	}
-	e := &revocationEndpoint{store: c.Store, authorize: c.Authorize, global: global, callers: make(map[string]*requestBucket, len(c.Callers)), slots: make(chan struct{}, c.MaxActive), timeout: timeout}
+	e := &revocationEndpoint{store: c.Store, publicationHealth: c.PublicationHealth, authorize: c.Authorize, global: global, callers: make(map[string]*requestBucket, len(c.Callers)), slots: make(chan struct{}, c.MaxActive), timeout: timeout}
 	for service, limit := range c.Callers {
 		if !validID(service, 64) || limit.PerSecond < 1 || limit.PerSecond > 1000000 || limit.Burst < 1 || limit.Burst > 1000000 {
 			return nil, ErrConfig
@@ -229,6 +234,17 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		now := time.Now()
 		if until.IsZero() || !now.Before(until) || until.After(now.Add(5*time.Second)) {
 			return time.Time{}, controlstate.ErrUnavailable
+		}
+		if e.publicationHealth != nil {
+			issuers, err := e.store.UserRevocationIssuers(peer.ServiceID)
+			if err != nil {
+				return time.Time{}, err
+			}
+			health, err := e.publicationHealth.Health(ctx, issuers)
+			if err != nil {
+				return time.Time{}, err
+			}
+			until = earliest(until, health)
 		}
 		return earliest(until, grant.ExpiresAt, peer.Certificate.NotAfter, deadline), nil
 	}

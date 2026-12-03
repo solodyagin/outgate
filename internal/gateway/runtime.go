@@ -97,11 +97,30 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	var publicationHealth *controlstate.IssuerPublicationAuthority
+	if s.Revocations != nil {
+		publicationHealth = s.Revocations.PublicationHealth
+	}
+	if s.SessionRevocations != nil && s.SessionRevocations.Authority != nil {
+		if s.Revocations != nil && publicationHealth != s.SessionRevocations.Authority {
+			return nil, servicecall.ErrConfig
+		}
+		publicationHealth = s.SessionRevocations.Authority
+	}
 	prior := config.Tunnel.AdditionalSecurity
 	config.Tunnel.AdditionalSecurity = func(ctx context.Context) (time.Time, error) {
 		deadline, err := fresh(ctx, config.KeyHealth)
 		if err != nil {
 			return time.Time{}, err
+		}
+		if publicationHealth != nil {
+			issuerUntil, err := fresh(ctx, publicationHealth.HealthAll)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if issuerUntil.Before(deadline) {
+				deadline = issuerUntil
+			}
 		}
 		if prior != nil {
 			other, err := fresh(ctx, prior)

@@ -240,3 +240,10 @@ handlers before closing the store.
 Actual issuer policy/profile providers and source-to-network ingestion acceptance
 remain separate integrations. No schema, dependency or SDK pin changes are needed
 for this storage boundary.
+
+`NewIssuerPublicationAuthority` provides configured exact issuer/kind scope,
+trusted absolute retention/permanent retirement evidence, bounded live source
+health and a generation fence for the publisher. Filtered GET and shared runtime
+readiness can use the same authority. See [issuer authority](issuer-authority.md)
+for required upstream evidence, limits, lifecycle and the remaining production
+adapter/persistence integrations.

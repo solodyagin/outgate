@@ -30,6 +30,7 @@ type PublisherPolicy struct {
 	SessionRevoke, KeyRevoke bool
 	RetainUntil              time.Time
 	PermanentKeyRetirement   bool
+	current                  func() error // concrete issuer authority generation/health fence; never wire input
 }
 
 // UserPublisherConfig is trusted installation input. Authorize must check current
@@ -131,6 +132,9 @@ func (p *UserPublisher) Publish(ctx context.Context, state *tls.ConnectionState,
 		now := time.Now().UTC()
 		if ctx.Err() != nil || now.Before(started) || !now.Before(until) {
 			return ErrUnavailable
+		}
+		if policy.current != nil {
+			return policy.current()
 		}
 		return nil
 	}
