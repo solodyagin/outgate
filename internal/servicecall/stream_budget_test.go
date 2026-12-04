@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,9 +40,7 @@ func TestSignedSSEBudgetSharedSessionAndCleanup(t *testing.T) {
 			must(t, err)
 			f.config.Streams = pool
 			f.config.Requests = requestPool(t, 6, 6)
-			now := time.Now()
-			f.config.Issuer, err = delegation.New(delegation.Config{Issuer: "https://issuer.test", Claims: delegation.ClaimMap{UserID: "sub", Roles: "roles", SessionID: "sid"}, Keys: delegation.KeySnapshot{Keys: map[string]*rsa.PublicKey{"test-key": &key.PublicKey}, LoadedAt: now.Add(-time.Second), ValidUntil: now.Add(time.Minute)}})
-			must(t, err)
+			f.config.Issuer = streamIssuerFromJWKS(t, key)
 			f.config.Authorize = func(_ context.Context, call Call) (time.Time, error) {
 				if call.HasUser && (call.User.Issuer != "https://issuer.test" || call.User.SessionID == "") {
 					return time.Time{}, ErrForbidden
@@ -166,6 +166,40 @@ type streamCleanupBody struct {
 
 func (b *streamCleanupBody) Read([]byte) (int, error) { <-b.ctx.Done(); return 0, b.ctx.Err() }
 func (b *streamCleanupBody) Close() error             { b.entered <- struct{}{}; <-b.release; return nil }
+
+// A real HTTPS issuer source exercises the published pinned SDK before signed
+// JWT/call/mTLS admission. The fixture still supplies explicit test policy and
+// in-memory replay, so this is not production authority or durable acceptance.
+func streamIssuerFromJWKS(t *testing.T, key *rsa.PrivateKey) *delegation.Verifier {
+	t.Helper()
+	var fetches atomic.Int32
+	issuer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		if r.Method != "GET" || r.URL.RequestURI() != "/jwks" {
+			t.Error("unexpected JWKS fetch")
+		}
+		w.Header().Set("Content-Type", "application/jwk-set+json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{"kty": "RSA", "kid": "test-key", "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
+	}))
+	issuer.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	issuer.StartTLS()
+	t.Cleanup(issuer.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(issuer.Certificate())
+	loader, err := delegation.NewJWKSLoader(delegation.JWKSConfig{URL: issuer.URL + "/jwks", Roots: roots})
+	must(t, err)
+	t.Cleanup(func() {
+		must(t, loader.Shutdown(context.Background()))
+		if fetches.Load() != 1 {
+			t.Error("business requests triggered additional JWKS fetches")
+		}
+	})
+	keys, err := loader.Load(t.Context())
+	must(t, err)
+	verifier, err := delegation.New(delegation.Config{Issuer: "https://issuer.test", Claims: delegation.ClaimMap{UserID: "sub", Roles: "roles", SessionID: "sid"}, Keys: keys})
+	must(t, err)
+	return verifier
+}
 
 func signStreamUser(t *testing.T, f *fixture, key *rsa.PrivateKey, req *http.Request, sid string) {
 	t.Helper()
