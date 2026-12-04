@@ -103,3 +103,7 @@ body cleanup. It runs after transport binding; see [request budget semantics](..
 into one signed SSE pool, after response classification and through actual cleanup.
 See [SSE budget scope](../servicecall/stream-budgets.md). WebSocket, browser-session,
 renewable stream authorization, FD limits and full launch-profile inventory remain deferred.
+
+[Managed issuer mapping](issuer.md) отдельно проецирует interservice.identity
+с explicit JWKS CA startup input и owned SDK Run/Shutdown; полный launcher
+и остальные authority остаются отдельной работой.
