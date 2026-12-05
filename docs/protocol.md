@@ -294,6 +294,17 @@ credential revocation freshness. Codec не подтверждает authority/c
 Request/receipt/error codecs не подтверждают publisher scope, current credentials,
 UUID clock window, retention, CAS или durable commit; tunnel minor/ALPN не меняются.
 
+### 9.7. Filtered credential revocation HTTPS document
+
+Нормативный service-mTLS `GET /outgate/revocations?scope=credential` контракт:
+[credential revocations](credential-revocations.md), [schema](credential-revocations.schema.json),
+golden corpus `tests/fixtures/credential-revocations/v1`. Он задаёт постоянные
+service/SPKI/serial/grant/HMAC tombstones, exact recipient filter/epoch/cursor,
+complete Full/Delta/gap и freshness≤5s с sync≤2s. User scope/cursor независимы;
+source/store/HTTPS/runtime adapters остаются отдельными проверяемыми boundaries.
+Codec не подтверждает authentication, completeness или current authority;
+tunnel minor/ALPN/control bytes не меняются.
+
 ## 10. Discovery, mount и transport metadata
 
 Логический helper SDK разрешает target+mount через service mTLS discovery API, строит публичный raw URI и подписывает ожидаемый route_revision. Endpoint/authorization/cache — ТЗ 3.22; discovery не ходит в target handler и не разрешает доступ сам по себе. Route revision mismatch — 409 до nonce reserve/dispatch, cache invalidation без automatic business retry.

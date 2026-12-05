@@ -27,6 +27,7 @@ jobs:
       - run: python -B tests/verify_config.py
       - run: python -B tests/verify_credentials.py
       - run: python -B tests/verify_discovery.py
+      - run: python -B tests/verify_credential_revocations.py
       - run: python -B tests/verify_revocations.py
       - run: python -B tests/verify_session_revocations.py
       - run: python -B -m unittest discover -s tests -p "test_*.py"

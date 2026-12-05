@@ -3,7 +3,8 @@
 Нормативный user-профиль `GET /outgate/revocations?scope=user` на service mTLS
 listener дополняет ТЗ §5.5.4 и protocol §9. Это отдельный HTTPS document,
 не tunnel control message; minor/ALPN не меняются. Credential-профиль с более
-коротким freshness budget требует отдельного контракта и этим документом не задан.
+коротким freshness budget задан отдельно в [credential-revocations](credential-revocations.md);
+этот документ по-прежнему описывает только scope=user.
 Наличие codec/schema не означает наличие production endpoint или trusted source.
 
 ## Request и полномочия
