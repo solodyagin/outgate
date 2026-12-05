@@ -161,10 +161,10 @@ func (s *IssuerSources) Health(ctx context.Context) (time.Time, error) {
 }
 
 func (s *IssuerSources) Bind(base gateway.Config) (gateway.Config, error) {
-	if s == nil || s.issuer == nil || base.Service.Issuer != nil || !maps.Equal(base.Service.AttributeHeaders, s.headers) {
+	if s == nil || s.issuer == nil || base.Service.Issuer != nil || base.Service.ManagedIssuer != nil || !maps.Equal(base.Service.AttributeHeaders, s.headers) {
 		return gateway.Config{}, ErrProfile
 	}
-	base.Service.Issuer = s.issuer.Verifier()
+	base.Service.ManagedIssuer = s.issuer
 	prior := base.Tunnel.AdditionalSecurity
 	base.Tunnel.AdditionalSecurity = func(ctx context.Context) (time.Time, error) {
 		until, err := s.Health(ctx)

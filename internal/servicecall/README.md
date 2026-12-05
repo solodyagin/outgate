@@ -56,3 +56,11 @@ Issuer ingress `/outgate/session-revocations` и его suffix/escaped namespace
 reserved404 до отдельного authenticated POST adapter. Нормативный
 [mutation contract](../../docs/session-revocations.md) и SDK codec не включают
 publisher authorization или durable mutation автоматически.
+
+`Config.ManagedIssuer` явно подключает shared SDK managed issuer и bounded
+unknown-kid refresh через delivery.VerifyContext с admission context≤5s/parent/
+certificate bound. HMAC/expected binding проверяются до fetch, вся доставка
+повторно проверяется локально после него. `Config.Issuer` остаётся local-only;
+совместное задание запрещено. Source Run/Shutdown принадлежат composition;
+initial/expired cache не восстанавливается business request. Authorize, durable
+replay, Revalidate и единственный dispatch сохраняют независимые проверки.

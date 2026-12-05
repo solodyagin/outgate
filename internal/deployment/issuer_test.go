@@ -62,7 +62,7 @@ func TestIssuerPlanLoadBindLifecycleAndSignedAssertion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if base.Service.Issuer != nil || bound.Service.Issuer == nil || bound.KeyHealth != nil {
+	if base.Service.Issuer != nil || base.Service.ManagedIssuer != nil || bound.Service.Issuer != nil || bound.Service.ManagedIssuer == nil || bound.KeyHealth != nil {
 		t.Fatal("binding mutated caller or replaced independent security")
 	}
 	if _, err := bound.Tunnel.AdditionalSecurity(t.Context()); err == nil || prior.Load() != 0 {
@@ -84,14 +84,19 @@ func TestIssuerPlanLoadBindLifecycleAndSignedAssertion(t *testing.T) {
 		t.Fatal(err)
 	}
 	signed := message + "." + base64.RawURLEncoding.EncodeToString(sig)
-	if _, err := bound.Service.Issuer.Verify(signed, "my-service", "reports-service", time.Now()); err != nil {
+	if _, err := bound.Service.ManagedIssuer.Verifier().Verify(signed, "my-service", "reports-service", time.Now()); err != nil {
 		t.Fatal("configured managed issuer could not verify assertion", err)
 	}
-	if err := bound.Service.Issuer.ReplaceKeys(delegation.KeySnapshot{Keys: map[string]*rsa.PublicKey{"key": &key.PublicKey}, LoadedAt: now, ValidUntil: now.Add(time.Minute)}); err == nil {
+	if err := bound.Service.ManagedIssuer.Verifier().ReplaceKeys(delegation.KeySnapshot{Keys: map[string]*rsa.PublicKey{"key": &key.PublicKey}, LoadedAt: now, ValidUntil: now.Add(time.Minute)}); err == nil {
 		t.Fatal("managed source override accepted")
 	}
 	if _, err := source.Bind(bound); !errors.Is(err, ErrProfile) {
 		t.Fatal("issuer override accepted")
+	}
+	static := base
+	static.Service.Issuer = source.Verifier()
+	if _, err := source.Bind(static); !errors.Is(err, ErrProfile) {
+		t.Fatal("existing static issuer overridden")
 	}
 	mismatch := base
 	mismatch.Service.AttributeHeaders = nil
@@ -116,7 +121,7 @@ func TestIssuerPlanLoadBindLifecycleAndSignedAssertion(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("issuer loop not joined")
 	}
-	if _, err := bound.Service.Issuer.Verify(signed, "my-service", "reports-service", time.Now()); err == nil {
+	if _, err := bound.Service.ManagedIssuer.Verifier().Verify(signed, "my-service", "reports-service", time.Now()); err == nil {
 		t.Fatal("shutdown did not fence borrowed verifier")
 	}
 	if _, err := bound.Tunnel.AdditionalSecurity(t.Context()); err == nil {

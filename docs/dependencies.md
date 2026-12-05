@@ -1,6 +1,6 @@
 # Зависимости транспорта и хранилищ
 
-Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.4. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261204181001-6a24e9cb3b7e` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
+Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.4. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261205180437-2e5840a37762` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
 
 Gateway compiled test inventory хранится в [docs/sbom.cdx.json](sbom.cdx.json) и сверяется `python3 -B tests/verify_sbom.py` из корня на Linux/Windows amd64. В нём закреплены compiled external modules по каждой ОС и Go stdlib; тексты лицензий MIT/BSD-3-Clause находятся в `third-party/`. Это отдельный inventory от transport/storage smoke module и будущего release binary. `go mod verify`, race/vet и vulnerability scan проверяют текущий граф; изменение SDK revision требует синхронного обновления обоих test inventories.
 
@@ -66,14 +66,22 @@ SDK pin `f0ebe0d617db0f264aec865f11328c26fafabbda` сохраняет strict iss
 
 SDK pin `acead0360e72b691760cddca6a6a04b3c480def9` включает bounded issuer Publisher (`a2cda0c`) и explicit absolute deadline checks после I/O cleanup/decode. Publisher→actual gateway POST→GET/Synchronizer/CheckUser проверяется без local replace; оба module graphs/checksums/SBOM обновлены вместе, остальные версии сохранены.
 
-Текущий SDK pin `03a397e5f62b0f246e11f12b0f3ef1deb9b8462f` добавляет fixed-HTTPS
-JWKSLoader в delegation без изменения module dependencies/wire/schema. Gateway
-и dependency-test module используют один published pseudo-version без local
-replace; оба compiled inventories и checksums обновлены. Native signed mTLS/SSE
-fixture получает issuer RSA key из реального HTTPS JWKS source этого pin перед
-JWT admission. Production issuer binding/refresh scheduler этим обновлением
-не включаются; template использует тот же SDK pin отдельно.
+Текущий SDK pin `2e5840a` включает fixed-HTTPS JWKSLoader, managed issuer и
+explicit delivery.Config.Issuer/VerifyContext API из `71d85ca`. Servicecall
+использует admission context для проверки, а deployment PlanIssuer/IssuerSources
+подключает managed issuer с explicit roots. HMAC/expected binding предшествуют
+bounded unknown-kid fetch с общим gate≥30s; полная local HMAC/JWT/header проверка
+повторяется после него. Static verifier остаётся без I/O. Source lifecycle
+принадлежит composition; production policy/revocation authority и launcher
+остаются отдельной работой.
 
-SDK pin `6a24e9c` добавляет managed issuer binding/refresh runtime; оба graphs,
-compiled inventories и checksums обновлены без остальных version changes.
-Deployment PlanIssuer использует этот API с explicit roots и borrowed local verifier.
+Gateway и dependency-test module используют один published pseudo-version без
+local replace; оба compiled inventories и checksums обновлены синхронно,
+остальные module versions неизменны. Native signed mTLS integration проверяет
+rotation на HTTP1/HTTP2, обе signing legs, replay-before-dispatch и отмену actual
+JWKS fetch через HTTP2 admission context. Fixtures используют test policy и
+in-memory replay, без production authority/durable signed acceptance.
+
+SDK `2e5840a` также уточняет client cancellation fixture: сервер явно abort-ит
+stream вместо гонки normal EOF с отменой. Production код SDK между `71d85ca` и
+`2e5840a` идентичен. Root SDK license проверен против скачанного модуля.

@@ -77,7 +77,8 @@ type Config struct {
 	TrustDomain        string
 	AllowedAuthorities []string // exact Host/:authority values, including configured ports
 	AttributeHeaders   map[string]string
-	Issuer             *delegation.Verifier
+	Issuer             *delegation.Verifier // local-only; mutually exclusive with ManagedIssuer
+	ManagedIssuer      *delegation.Issuer   // explicit shared bounded unknown-kid refresh
 	Routes             *registry.Registry
 	Replay             Replay
 	ReplayNamespace    string
@@ -164,7 +165,7 @@ func NewServer(config Config) (*http.Server, error) {
 		config.Authenticate == nil || config.Authorize == nil || config.Resolve == nil {
 		return nil, ErrConfig
 	}
-	verifier, err := delivery.New(delivery.Config{Leg: httpsig.Call, AttributeHeaders: config.AttributeHeaders, JWT: config.Issuer})
+	verifier, err := delivery.New(delivery.Config{Leg: httpsig.Call, AttributeHeaders: config.AttributeHeaders, JWT: config.Issuer, Issuer: config.ManagedIssuer})
 	if err != nil {
 		return nil, ErrConfig
 	}
@@ -264,7 +265,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	binding := delivery.Binding{Caller: peer.ServiceID, Target: fields.Get("X-Outgate-Target-Service"), GrantID: grantID}
-	verified, err := h.verifier.Verify(meta, key, binding, time.Now())
+	verified, err := h.verifier.VerifyContext(admission, meta, key, binding)
 	if err != nil {
 		rejectRequest(w, req, http.StatusUnauthorized)
 		return
