@@ -22,7 +22,8 @@ var (
 )
 
 type Config struct {
-	UserRevocations *UserRevocationConfig // explicit trusted source configuration; nil disables user source
+	CredentialRevocations *CredentialRevocationConfig // explicit immutable recipient source; nil disables
+	UserRevocations       *UserRevocationConfig       // explicit trusted source configuration; nil disables user source
 	// Services is the trusted configured registration path allowlist.
 	Services         map[string][]string
 	RootFrontend     string

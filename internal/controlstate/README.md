@@ -2,7 +2,7 @@
 
 Implements the initial storage part of [requirements §§3.23 and 5.5.1–5.5.2](../../docs/requirements.md), using the target kinds from [Admin API](../../docs/admin-openapi.yaml).
 
-`Initialize` explicitly provisions schema version 5 in a dedicated control database. `Open` requires the existing database, WAL and owner file, a matching independently provisioned epoch, SQLite WAL/FULL, foreign keys and a successful integrity check. Missing, corrupt or unsupported state is rejected. Published v1/v2/v3/v4 installations require explicit `Upgrade(ctx, config)` while stopped: it takes the owner lock and transactionally preserves epoch, revision, revocations, grants/access, generation checkpoints, operations and pending outbox, adding only missing tables, the registry snapshot sentinel where required, and disabled user-revocation metadata. `Open` never migrates automatically; older readers reject v5 metadata. Repeating Upgrade on valid v5 state is harmless. Legacy layouts never persisted route ownership: migration cannot reconstruct it or declare the registry ready. The epoch is a restore fence supplied by trusted deployment state; detecting an authorized restore and advancing that fence remain deployment responsibilities. Never derive the expected epoch from the database being checked.
+`Initialize` explicitly provisions schema version 6 in a dedicated control database. `Open` requires the existing DB/WAL/owner files, matching independently provisioned epoch, WAL/FULL, foreign keys and integrity. Published schemas1…5 require offline `Upgrade(ctx, config)` under the owner lock; Open never migrates or recreates state. Upgrade preserves credential/user/grant/access/registry/generation/operation/outbox history, leaves the new credential source disabled and preserves an already enabled v5 user source with matching config. Older readers reject6; rollback requires an authorized consistent backup/epoch/evidence restore. Valid6 Upgrade is a no-op. See [credential source and migration manifest](credential-source.md).
 
 The process holds an exclusive nonblocking OS lock on the persistent `.owner` file (Linux flock, Windows LockFileEx). A second process is rejected. Do not delete the lock file while running. Operations check database/WAL/owner file identities, and `Close` waits for checked-out operations before releasing ownership. Unsupported operating systems fail closed. Files are provisioned with owner-only Unix permissions; deployment must also set appropriate Windows directory/file ACLs.
 
@@ -187,12 +187,11 @@ The HTTP adapter must additionally enforce the normative64 KiB codec bound and
 freshness at send time. No production endpoint, SDK scheduler, runtime user-check
 binding or active-flow revocation guarantee is supplied by these methods alone.
 
-Schema v5 `Upgrade` preserves all v1/v2/v3/v4 control history, including v4 registry
-snapshots. It always leaves the user source disabled. Passing enabled user-source
-configuration for a legacy upgrade is rejected, and subsequently changing config
-cannot enable the empty sentinel. A valid already provisioned v5 Upgrade is an
-idempotent no-op with matching configuration. Existing installations require the
-future explicit authenticated bootstrap/import before enabling this source.
+Schema6 Upgrade from1…4 leaves user source disabled and rejects an enabled
+user config; upgrading5 preserves its exact current user source/hash/entries.
+Changing startup config cannot enable an empty sentinel. New credential source
+is always disabled by legacy Upgrade. Authenticated bootstrap/import remains
+separate; see [migration details](credential-source.md).
 
 ### Authenticated issuer publication boundary
 
@@ -247,3 +246,10 @@ health and a generation fence for the publisher. Filtered GET and shared runtime
 readiness can use the same authority. See [issuer authority](issuer-authority.md)
 for required upstream evidence, limits, lifecycle and the remaining production
 adapter/persistence integrations.
+
+### Credential source
+
+[Filtered durable credential source](credential-source.md) adds explicit immutable
+recipient filters, an independent cursor, continuity floors and clock/hash fences.
+Revoke/source feed/audit stay one WAL/FULL mutation; policy cannot expand outside
+the provisioned filter. Typed Full/Delta/gap does not enable HTTP or SDK syncing.

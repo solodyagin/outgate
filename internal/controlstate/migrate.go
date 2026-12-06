@@ -19,12 +19,12 @@ INSERT INTO registry_snapshot VALUES(1,'','0',X'');
 CREATE INDEX security_results_action ON security_results(action);
 `
 
-// Upgrade explicitly advances provisioned v1/v2/v3/v4 state to v5 under owner lock.
+// Upgrade explicitly advances provisioned v1/v2/v3/v4/v5 state to v6 under owner lock.
 // Open never migrates implicitly. Network ownership is not restored after restart.
 func Upgrade(ctx context.Context, config Config) error {
 	var store *Store
 	var err error
-	for _, version := range []int{1, 2, 3, 4, 5} {
+	for _, version := range []int{1, 2, 3, 4, 5, 6} {
 		store, err = openVersion(ctx, config, version)
 		if err == nil {
 			break
@@ -34,10 +34,10 @@ func Upgrade(ctx context.Context, config Config) error {
 		return ErrUnavailable
 	}
 	defer store.Close()
-	if store.version == 5 {
+	if store.version == 6 {
 		return nil
 	}
-	if config.UserRevocations != nil {
+	if config.CredentialRevocations != nil || store.version < 5 && config.UserRevocations != nil {
 		return ErrConfig
 	}
 	conn, err := store.connection(ctx)
@@ -54,8 +54,8 @@ func Upgrade(ctx context.Context, config Config) error {
 		return err
 	}
 	migration := `ALTER TABLE control_metadata RENAME TO control_metadata_old;
- CREATE TABLE control_metadata(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL CHECK(version=5),epoch BLOB NOT NULL CHECK(length(epoch)=32),revision TEXT NOT NULL) STRICT;
- INSERT INTO control_metadata SELECT id,5,epoch,revision FROM control_metadata_old;
+ CREATE TABLE control_metadata(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL CHECK(version=6),epoch BLOB NOT NULL CHECK(length(epoch)=32),revision TEXT NOT NULL) STRICT;
+ INSERT INTO control_metadata SELECT id,6,epoch,revision FROM control_metadata_old;
  DROP TABLE control_metadata_old;`
 	if store.version == 1 {
 		migration += securitySchema
@@ -66,8 +66,12 @@ func Upgrade(ctx context.Context, config Config) error {
 	if store.version < 4 {
 		migration += registrySchema
 	}
-	migration += userRevocationSchema
-	migration += "INSERT INTO user_revocation_state VALUES(1,X'',0);"
+	if store.version < 5 {
+		migration += userRevocationSchema
+		migration += "INSERT INTO user_revocation_state VALUES(1,X'',0);"
+	}
+	migration += credentialSourceSchema
+	migration += "INSERT INTO credential_source_state VALUES(1,X'','0',0);"
 	if _, err := tx.ExecContext(ctx, migration); err != nil {
 		return ErrUnavailable
 	}

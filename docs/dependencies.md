@@ -55,7 +55,7 @@ clean reopen и явная ротация отозванного grant. При �
 и серверный blocked policy callback остаются независимыми owners: store/slot
 освобождаются только после своего actual cleanup.
 
-Private SQL schema gateway остаётсяv5; tunnel wire/schema/fixtures не менялись.
+Private SQL schema gateway —v6 (explicit offline Upgrade1…5→6); tunnel wire/schema/fixtures не менялись.
 Оба test inventories обновлены вместе с SDK checksum, local replace отсутствует.
 Остальные dependencies и root SDK license не меняются. Наличие SDK в graph не
 включает scheduler/production authority автоматически. Issuer ingress, legacy

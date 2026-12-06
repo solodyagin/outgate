@@ -17,6 +17,9 @@ func legacyDatabase(t *testing.T) (Config, Command, Result) {
 	result, err := s.Revoke(t.Context(), c)
 	must(t, err)
 	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE credential_recipient_floors;
+ DROP TABLE credential_revocation_feed;
+ DROP TABLE credential_source_state;
  DROP TABLE user_revocations;
  DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
@@ -47,6 +50,9 @@ func TestUpgradeV3PreservesGenerationFenceAndRequiresRegistryBootstrap(t *testin
 	revision, err := s.Revision(t.Context())
 	must(t, err)
 	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE credential_recipient_floors;
+ DROP TABLE credential_revocation_feed;
+ DROP TABLE credential_source_state;
  DROP TABLE user_revocations;
  DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
@@ -102,6 +108,9 @@ func TestFailedV3UpgradeRollsBackRegistryAddition(t *testing.T) {
 	c := securityConfig(t)
 	s := fixture(t, c)
 	_, err := s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE credential_recipient_floors;
+ DROP TABLE credential_revocation_feed;
+ DROP TABLE credential_source_state;
  DROP TABLE user_revocations;
  DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
@@ -208,6 +217,9 @@ func TestUpgradeV2PreservesGrantsAndPolicies(t *testing.T) {
 	revision, err := s.Revision(t.Context())
 	must(t, err)
 	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE credential_recipient_floors;
+ DROP TABLE credential_revocation_feed;
+ DROP TABLE credential_source_state;
  DROP TABLE user_revocations;
  DROP TABLE user_revocation_state;
  DROP TABLE registry_snapshot;
@@ -249,6 +261,9 @@ func TestUpgradeV4PreservesRegistryAndLeavesUserSourceDisabled(t *testing.T) {
 	before, err := s.LoadRegistry(t.Context(), cfg, 0)
 	must(t, err)
 	_, err = s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE credential_recipient_floors;
+ DROP TABLE credential_revocation_feed;
+ DROP TABLE credential_source_state;
  DROP TABLE user_revocations;
  DROP TABLE user_revocation_state;
  ALTER TABLE control_metadata RENAME TO metadata_v5;
@@ -300,6 +315,9 @@ func TestFailedV4UpgradeRollsBackUserSchemaAndMetadata(t *testing.T) {
 	c := configuration(t)
 	s := fixture(t, c)
 	_, err := s.db.ExecContext(t.Context(), `BEGIN IMMEDIATE;
+ DROP TABLE credential_recipient_floors;
+ DROP TABLE credential_revocation_feed;
+ DROP TABLE credential_source_state;
  DROP TABLE user_revocations;
  DROP TABLE user_revocation_state;
  ALTER TABLE control_metadata RENAME TO metadata_v5;

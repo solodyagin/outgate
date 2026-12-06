@@ -249,6 +249,9 @@ func (s *Store) accessSnapshot(snapshot AccessSnapshot) (AccessSnapshot, error) 
 		y, _ := json.Marshal(b)
 		return strings.Compare(string(x), string(y))
 	})
+	if !s.credentialAccessCovered(result) {
+		return AccessSnapshot{}, ErrConfig
+	}
 	return result, nil
 }
 

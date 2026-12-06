@@ -15,7 +15,7 @@ import (
 // including for retries. Actor comes from authenticated state, never the body.
 func (s *Store) Revoke(ctx context.Context, c Command) (Result, error) {
 	now := time.Now().UTC()
-	if !c.valid(now) {
+	if !c.valid(now) || s.config.CredentialRevocations != nil && !canonicalCredentialTarget(c.Target) {
 		return Result{}, ErrConfig
 	}
 	encoded, err := json.Marshal(c)
@@ -33,7 +33,16 @@ func (s *Store) Revoke(ctx context.Context, c Command) (Result, error) {
 		return Result{}, ErrUnavailable
 	}
 	defer tx.Rollback()
+	// Waiting for the sole database owner is not a wall-clock rollback.
+	now = time.Now().UTC()
+	if !c.valid(now) {
+		return Result{}, ErrConfig
+	}
 	revision, err := s.metadata(ctx, tx)
+	if err != nil {
+		return Result{}, err
+	}
+	credentialSequence, err := s.credentialSourceState(ctx, tx, now)
 	if err != nil {
 		return Result{}, err
 	}
@@ -87,8 +96,15 @@ func (s *Store) Revoke(ctx context.Context, c Command) (Result, error) {
 	if count >= s.config.MaxOutboxEvents || bytes > s.config.MaxOutboxBytes-int64(len(payload)) {
 		return Result{}, ErrOutboxFull
 	}
+	credentialNext, err := s.nextCredentialCursor(ctx, tx, credentialSequence)
+	if err != nil {
+		return Result{}, err
+	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO credential_revocations VALUES(?,?,?,?,?)", c.Target.Kind, c.Target.ServiceID, c.Target.Value, next, timestamp); err != nil {
 		return Result{}, ErrUnavailable
+	}
+	if err := s.recordCredentialSource(ctx, tx, c.Target, credentialNext, now); err != nil {
+		return Result{}, err
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO control_operations VALUES(?,?,?,?)", c.OperationID, fingerprint[:], next, timestamp); err != nil {
 		return Result{}, ErrUnavailable

@@ -28,7 +28,11 @@ func (s *Store) ReplaceAccess(ctx context.Context, c Change, snapshot AccessSnap
 		Change   Change
 		Snapshot AccessSnapshot
 	}{"access_replaced", c, snapshot}
-	encoded, _, err := s.securityMutation(ctx, c, "access_replaced", request, func(tx *sql.Tx, revision uint64, _ time.Time) ([]byte, Target, error) {
+	var guard func(*sql.Tx, time.Time) error
+	if s.config.CredentialRevocations != nil {
+		guard = func(tx *sql.Tx, now time.Time) error { _, err := s.credentialSourceState(ctx, tx, now); return err }
+	}
+	encoded, _, err := s.securityMutationGuarded(ctx, c, "access_replaced", request, guard, func(tx *sql.Tx, revision uint64, _ time.Time) ([]byte, Target, error) {
 		updated, err := tx.ExecContext(ctx, "UPDATE access_snapshot SET payload=? WHERE id=1", data)
 		if err != nil {
 			return nil, Target{}, ErrUnavailable
