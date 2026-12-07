@@ -90,7 +90,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	if config.MaxRequests < 1 || config.MaxRequests > 1000000 || config.KeyHealth == nil ||
 		config.Connections.MaxConnections < 1 || config.Connections.ConnectionsPerIP < 1 || config.Connections.ConnectionsPerIP > config.Connections.MaxConnections ||
 		len(s.Certificate.Certificate) != 0 || s.Certificate.PrivateKey != nil || s.ClientRoots != nil || s.TrustDomain != "" ||
-		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || s.RenewSecurity != nil || config.State.Store != nil || s.Revocations != nil && s.Revocations.Store != nil || s.SessionRevocations != nil && s.SessionRevocations.Store != nil {
+		s.Routes != nil || s.Replay != nil || s.ReplayNamespace != "" || s.Resolve != nil || s.Authenticate != nil || s.Authorize != nil || s.Revalidate != nil || s.RenewSecurity != nil || config.State.Store != nil || s.CredentialRevocations != nil && s.CredentialRevocations.Store != nil || s.Revocations != nil && s.Revocations.Store != nil || s.SessionRevocations != nil && s.SessionRevocations.Store != nil {
 		return nil, servicecall.ErrConfig
 	}
 	active, err := activeRecipientKeys(config)
@@ -539,6 +539,14 @@ func bindRevocationStore(config servicecall.Config, store *controlstate.Store) (
 		owned := *config.Revocations
 		owned.Store = store
 		config.Revocations = &owned
+	}
+	if config.CredentialRevocations != nil {
+		if config.CredentialRevocations.Store != nil || store == nil {
+			return servicecall.Config{}, servicecall.ErrConfig
+		}
+		owned := *config.CredentialRevocations
+		owned.Store = store
+		config.CredentialRevocations = &owned
 	}
 	if config.SessionRevocations != nil {
 		if config.SessionRevocations.Store != nil || store == nil {

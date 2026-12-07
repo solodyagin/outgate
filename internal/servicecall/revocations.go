@@ -33,7 +33,32 @@ type RevocationConfig struct {
 	Timeout           time.Duration // default2s; only tightening is allowed
 }
 
+// CredentialRevocationConfig independently enables the credential scope. Authorize
+// has the same current peer/grant/policy lease contract as RevocationConfig.
+// Credential source health/filter completeness is enforced by Store, independently
+// of user issuer publication health. Stores are borrowed until handler shutdown.
+type CredentialRevocationConfig struct {
+	Store      *controlstate.Store
+	Authorize  func(context.Context, Peer, controlstate.GrantRecord) (time.Time, error)
+	GlobalRate GlobalRate
+	Callers    map[string]CallerLimit
+	MaxActive  int
+	Timeout    time.Duration
+}
+
+func newCredentialRevocationEndpoint(c *CredentialRevocationConfig) (*revocationEndpoint, error) {
+	if c == nil {
+		return nil, nil
+	}
+	e, err := newRevocationEndpoint(&RevocationConfig{Store: c.Store, Authorize: c.Authorize, GlobalRate: c.GlobalRate, Callers: c.Callers, MaxActive: c.MaxActive, Timeout: c.Timeout})
+	if err == nil {
+		e.scope = "credential"
+	}
+	return e, err
+}
+
 type revocationEndpoint struct {
+	scope             string
 	store             *controlstate.Store
 	publicationHealth *controlstate.IssuerPublicationAuthority
 	authorize         func(context.Context, Peer, controlstate.GrantRecord) (time.Time, error)
@@ -64,7 +89,7 @@ func newRevocationEndpoint(c *RevocationConfig) (*revocationEndpoint, error) {
 	if err != nil {
 		return nil, ErrConfig
 	}
-	e := &revocationEndpoint{store: c.Store, publicationHealth: c.PublicationHealth, authorize: c.Authorize, global: global, callers: make(map[string]*requestBucket, len(c.Callers)), slots: make(chan struct{}, c.MaxActive), timeout: timeout}
+	e := &revocationEndpoint{scope: "user", store: c.Store, publicationHealth: c.PublicationHealth, authorize: c.Authorize, global: global, callers: make(map[string]*requestBucket, len(c.Callers)), slots: make(chan struct{}, c.MaxActive), timeout: timeout}
 	for service, limit := range c.Callers {
 		if !validID(service, 64) || limit.PerSecond < 1 || limit.PerSecond > 1000000 || limit.Burst < 1 || limit.Burst > 1000000 {
 			return nil, ErrConfig
@@ -80,6 +105,10 @@ func newRevocationEndpoint(c *RevocationConfig) (*revocationEndpoint, error) {
 // parseRevocationQuery decodes URI query exactly once, with bounded structure.
 // The result selects only synchronization position, never a service or issuer.
 func parseRevocationQuery(raw string) (*uint64, [32]byte, error) {
+	return parseScopedRevocationQuery(raw, "user")
+}
+
+func parseScopedRevocationQuery(raw, scope string) (*uint64, [32]byte, error) {
 	var epoch [32]byte
 	if len(raw) == 0 || len(raw) > 512 {
 		return nil, epoch, ErrConfig
@@ -90,7 +119,7 @@ func parseRevocationQuery(raw string) (*uint64, [32]byte, error) {
 		}
 	}
 	fields, err := url.ParseQuery(raw)
-	if err != nil || fields.Get("scope") != "user" {
+	if err != nil || fields.Get("scope") != scope {
 		return nil, epoch, ErrConfig
 	}
 	for key, values := range fields {
@@ -147,7 +176,7 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		revocationReject(w, r, http.StatusBadRequest)
 		return
 	}
-	after, epoch, err := parseRevocationQuery(r.URL.RawQuery)
+	after, epoch, err := parseScopedRevocationQuery(r.URL.RawQuery, e.scope)
 	if err != nil {
 		revocationReject(w, r, http.StatusBadRequest)
 		return
@@ -260,27 +289,9 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		deny(err)
 		return
 	}
-	snapshot, err := e.store.UserRevocations(ctx, controlstate.UserRevocationQuery{ServiceID: peer.ServiceID, After: after, Epoch: epoch})
+	encoded, validUntil, gap, err := e.snapshot(ctx, peer.ServiceID, after, epoch)
 	if err != nil {
 		deny(err)
-		return
-	}
-	response := v1.UserRevocationsResponse{ServiceID: peer.ServiceID, Scope: "user", Epoch: hex.EncodeToString(snapshot.Epoch[:]), Full: after == nil, Gap: snapshot.RequiresFull, Cursor: v1.U64(snapshot.Revision), ObservedAt: v1.U64(snapshot.ObservedAt.Unix()), Entries: []v1.UserRevocationEntry{}}
-	if after != nil {
-		response.BaseCursor = v1.U64(*after)
-	}
-	if snapshot.RequiresFull {
-		response.Full = false
-		response.ValidUntil = response.ObservedAt
-	} else {
-		response.ValidUntil = v1.U64(snapshot.ValidUntil.Unix())
-		for _, item := range snapshot.Items {
-			response.Entries = append(response.Entries, v1.UserRevocationEntry{Kind: item.Kind, Issuer: item.Issuer, Value: item.Value, ExpiresAt: v1.U64(item.ExpiresAt.Unix())})
-		}
-	}
-	encoded, err := v1.EncodeUserRevocationsResponse(response)
-	if err != nil {
-		revocationReject(w, r, http.StatusServiceUnavailable)
 		return
 	}
 	// Neither a valid source snapshot nor a cached grant grants future authority.
@@ -291,8 +302,8 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		return
 	}
 	until := earliest(admissionUntil, currentUntil)
-	if !snapshot.RequiresFull {
-		until = earliest(until, snapshot.ValidUntil)
+	if !gap {
+		until = earliest(until, validUntil)
 	}
 	if ctx.Err() != nil || !time.Now().Before(until) {
 		revocationReject(w, r, http.StatusServiceUnavailable)
@@ -310,4 +321,52 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		// the slot: server finishRequest must not become an unbounded body writer.
 		_ = controller.Flush()
 	}
+}
+
+// snapshot uses only SDK wire definitions. Both codecs preflight complete JSON
+// size before allocating the serialized body; oversized sources cannot paginate.
+func (e *revocationEndpoint) snapshot(ctx context.Context, service string, after *uint64, epoch [32]byte) ([]byte, time.Time, bool, error) {
+	if e.scope == "credential" {
+		snapshot, err := e.store.CredentialRevocations(ctx, controlstate.CredentialRevocationQuery{ServiceID: service, After: after, Epoch: epoch})
+		if err != nil {
+			return nil, time.Time{}, false, err
+		}
+		response := v1.CredentialRevocationsResponse{ServiceID: service, Scope: "credential", Epoch: hex.EncodeToString(snapshot.Epoch[:]), Full: after == nil, Gap: snapshot.RequiresFull, Cursor: v1.U64(snapshot.Cursor), ObservedAt: v1.U64(snapshot.ObservedAt.Unix()), Entries: []v1.CredentialRevocationEntry{}}
+		if after != nil {
+			response.BaseCursor = v1.U64(*after)
+		}
+		if snapshot.RequiresFull {
+			response.Full = false
+			response.ValidUntil = response.ObservedAt
+		} else {
+			response.ValidUntil = v1.U64(snapshot.ValidUntil.Unix())
+			for _, item := range snapshot.Items {
+				response.Entries = append(response.Entries, v1.CredentialRevocationEntry{Kind: item.Kind, ServiceID: item.ServiceID, Value: item.Value})
+			}
+		}
+		encoded, err := v1.EncodeCredentialRevocationsResponse(response)
+		return encoded, snapshot.ValidUntil, snapshot.RequiresFull, err
+	}
+	snapshot, err := e.store.UserRevocations(ctx, controlstate.UserRevocationQuery{ServiceID: service, After: after, Epoch: epoch})
+	if err != nil {
+		return nil, time.Time{}, false, err
+	}
+	response := v1.UserRevocationsResponse{ServiceID: service, Scope: "user", Epoch: hex.EncodeToString(snapshot.Epoch[:]), Full: after == nil, Gap: snapshot.RequiresFull, Cursor: v1.U64(snapshot.Revision), ObservedAt: v1.U64(snapshot.ObservedAt.Unix()), Entries: []v1.UserRevocationEntry{}}
+	if after != nil {
+		response.BaseCursor = v1.U64(*after)
+	}
+	if snapshot.RequiresFull {
+		response.Full = false
+		response.ValidUntil = response.ObservedAt
+	} else {
+		response.ValidUntil = v1.U64(snapshot.ValidUntil.Unix())
+		for _, item := range snapshot.Items {
+			response.Entries = append(response.Entries, v1.UserRevocationEntry{Kind: item.Kind, Issuer: item.Issuer, Value: item.Value, ExpiresAt: v1.U64(item.ExpiresAt.Unix())})
+		}
+	}
+	encoded, err := v1.EncodeUserRevocationsResponse(response)
+	if err != nil {
+		return nil, time.Time{}, false, err
+	}
+	return encoded, snapshot.ValidUntil, snapshot.RequiresFull, nil
 }

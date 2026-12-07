@@ -2,7 +2,7 @@
 
 `Config.Revocations` явно включает только canonical
 `GET /outgate/revocations?scope=user` по [нормативному контракту](../../docs/revocations.md).
-Nil сохраняет reserved404; discovery и suffix/escaped path варианты не попадают
+Nil отключает user scope; при обоих выключенных GET scopes сохраняется reserved404; discovery и suffix/escaped path варианты не попадают
 в service dispatch или SPA. Это service-mTLS read API, не issuer ingestion/Admin
 API и не signed business request: HMAC/replay/route/Resolve/dispatch не выполняются.
 
@@ -65,7 +65,7 @@ runtime Store должен оставатьсяnil: runtime копирует end
 issuer filtering и operator recovery остаются по [controlstate](../controlstate/README.md).
 Upgrade legacy schema оставляет user source disabled; authenticated historical
 bootstrap/import/reconfiguration, issuer ingress, publisher health, YAML/launcher
-mapping, credential revocation profile и production Lookup/CheckUser/readiness
+mapping, SDK credential consumer и production Lookup/CheckUser/readiness
 wiring остаются отдельной работой. Gateway SDK pin содержит опубликованный
 Synchronizer `10c0f2e`; integration tests вызывают настоящий Sync/Run против
 native endpoint с persisted recipient SQLite/CheckUser, без ручного Apply DTO.
@@ -74,3 +74,7 @@ key revoke, epoch/cursor rollback и explicit grant rotation. Клиентски
 Shutdown завершает только его actual cleanup; server policy callback может ещё
 держать свой slot/borrowed source, и server Shutdown обязан дождаться его отдельно.
 Это не production long-stream/platform/load acceptance.
+
+Credential scope включается независимо через `Config.CredentialRevocations`;
+см. [credential endpoint](credential-revocations.md). User-only конфигурация
+по-прежнему отклоняет credential query400 без user snapshot fallback.

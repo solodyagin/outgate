@@ -160,3 +160,10 @@ KeyHealth and prior AdditionalSecurity using the earliest valid lease. The same
 authority must guard filtered user-revocation GET freshness when POST is enabled.
 See [issuer authority](../controlstate/issuer-authority.md); the runtime does not
 invent upstream issuer metadata or persistence.
+
+`Service.CredentialRevocations` независимо включает credential GET и также
+принимает только nil Store: runtime копирует config и привязывает owned
+ControlStore, сохраняя handler shutdown guard. Quotas/read-policy lease задаются
+явно; source должен быть заранее provisioned в schema6. См.
+[credential endpoint](../servicecall/credential-revocations.md). Это не включает
+SDK credential synchronization или native5s active-session propagation.

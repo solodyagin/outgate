@@ -42,3 +42,23 @@ func TestSessionRevocationEndpointUsesOnlyOwnedControlStore(t *testing.T) {
 		t.Fatal("missing owned publisher store", err)
 	}
 }
+
+func TestCredentialRevocationEndpointUsesOnlyOwnedControlStore(t *testing.T) {
+	store := &controlstate.Store{}
+	original := servicecall.Config{CredentialRevocations: &servicecall.CredentialRevocationConfig{MaxActive: 4}}
+	bound, err := bindRevocationStore(original, store)
+	if err != nil || bound.CredentialRevocations.Store != store || original.CredentialRevocations.Store != nil || bound.CredentialRevocations == original.CredentialRevocations {
+		t.Fatal("source binding changed caller configuration or borrowed the wrong store")
+	}
+	for _, candidate := range []servicecall.Config{bound, {CredentialRevocations: &servicecall.CredentialRevocationConfig{Store: &controlstate.Store{}}}} {
+		if _, err := bindRevocationStore(candidate, store); !errors.Is(err, servicecall.ErrConfig) {
+			t.Fatal("explicit foreign/prebound store accepted", err)
+		}
+	}
+	if _, err := bindRevocationStore(original, nil); !errors.Is(err, servicecall.ErrConfig) {
+		t.Fatal("nil owned store accepted", err)
+	}
+	if unchanged, err := bindRevocationStore(servicecall.Config{}, store); err != nil || unchanged.CredentialRevocations != nil {
+		t.Fatal("endpoint implicitly enabled")
+	}
+}

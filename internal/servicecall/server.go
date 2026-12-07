@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -57,8 +58,9 @@ type Replay interface {
 }
 
 type Config struct {
-	SessionRevocations *SessionRevocationConfig // explicit issuer POST; nil keeps404
-	Revocations        *RevocationConfig        // explicit authenticated user snapshot endpoint; nil keeps404
+	SessionRevocations    *SessionRevocationConfig    // explicit issuer POST; nil keeps404
+	CredentialRevocations *CredentialRevocationConfig // explicit credential GET scope; nil rejects scope
+	Revocations           *RevocationConfig           // explicit authenticated user snapshot endpoint; nil keeps404
 	// Requests optionally shares owned-exchange total/per-target reservations.
 	// Nil leaves this boundary unconfigured; connection and runtime caps still apply.
 	Requests *resourcebudget.RequestBudget
@@ -104,12 +106,13 @@ type Config struct {
 type ingressConnectionKey struct{}
 
 type handler struct {
-	config       Config
-	verifier     *delivery.Verifier
-	signer       *httpsig.Profile
-	authorities  map[string]struct{}
-	revocations  *revocationEndpoint
-	publications *sessionRevocationEndpoint
+	config                Config
+	verifier              *delivery.Verifier
+	signer                *httpsig.Profile
+	authorities           map[string]struct{}
+	revocations           *revocationEndpoint
+	credentialRevocations *revocationEndpoint
+	publications          *sessionRevocationEndpoint
 }
 
 // NewServer prepares the dedicated mTLS listener. The runtime owns listener
@@ -121,6 +124,10 @@ func NewServer(config Config) (*http.Server, error) {
 		return nil, ErrConfig
 	}
 	revocations, err := newRevocationEndpoint(config.Revocations)
+	if err != nil {
+		return nil, err
+	}
+	credentialRevocations, err := newCredentialRevocationEndpoint(config.CredentialRevocations)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +190,7 @@ func NewServer(config Config) (*http.Server, error) {
 	}
 	var owners *handlerOwners
 	var connContext func(context.Context, net.Conn) context.Context
-	if config.Renewal != nil || revocations != nil || publications != nil {
+	if config.Renewal != nil || revocations != nil || credentialRevocations != nil || publications != nil {
 		owners = newHandlerOwners()
 		connContext = func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, ingressConnectionKey{}, conn)
@@ -200,7 +207,7 @@ func NewServer(config Config) (*http.Server, error) {
 		ReadHeaderTimeout: headerTimeout,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    32768,
-		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities, revocations: revocations, publications: publications}, bucket: bucket, policy: policy, owners: owners, publications: publications != nil, publicationTimeout: headerTimeout},
+		Handler:           &ingressHandler{next: &handler{config: config, verifier: verifier, signer: signer, authorities: authorities, revocations: revocations, credentialRevocations: credentialRevocations, publications: publications}, bucket: bucket, policy: policy, owners: owners, publications: publications != nil, publicationTimeout: headerTimeout},
 	}, nil
 }
 
@@ -225,7 +232,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	meta, fields, err := requestMetadata(req)
 	if err != nil {
-		if h.revocations != nil && req.URL != nil && req.URL.Path == "/outgate/revocations" && req.URL.RawPath == "" {
+		if (h.revocations != nil || h.credentialRevocations != nil) && req.URL != nil && req.URL.Path == "/outgate/revocations" && req.URL.RawPath == "" {
 			revocationReject(w, req, http.StatusBadRequest)
 			return
 		}
@@ -234,8 +241,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	path, _ := v1.DecodeRoutePath(meta.RawURI) // metadata validation already checked it
-	if path == "/outgate/revocations" && req.URL.Path == path && req.URL.RawPath == "" && h.revocations != nil {
-		h.revocations.serve(w, req, peer, fields.Get("X-Outgate-Deployment-Grant-Id"))
+	if path == "/outgate/revocations" && req.URL.Path == path && req.URL.RawPath == "" && (h.revocations != nil || h.credentialRevocations != nil) {
+		if len(req.URL.RawQuery) > 512 {
+			revocationReject(w, req, http.StatusBadRequest)
+			return
+		}
+		endpoint := h.revocations
+		if query, err := url.ParseQuery(req.URL.RawQuery); err == nil && query.Get("scope") == "credential" {
+			endpoint = h.credentialRevocations
+		}
+		if endpoint == nil {
+			revocationReject(w, req, http.StatusBadRequest)
+			return
+		}
+		endpoint.serve(w, req, peer, fields.Get("X-Outgate-Deployment-Grant-Id"))
 		return
 	}
 	if v1.MatchesPrefix("/outgate/session-revocations", path) {

@@ -2,8 +2,9 @@
 
 `Config.CredentialRevocations` явно включает typed источник поверх controlstate
 schema v6. `Initialize` создаёт источник только для новой установки; nil оставляет
-его выключенным. HTTP endpoint, SDK credential store/synchronizer и actual runtime
-propagation этим API не включаются. Нормативный wire profile —
+его выключенным. HTTP endpoint включается отдельно через
+[servicecall config](../servicecall/credential-revocations.md); SDK credential
+store/synchronizer и actual runtime propagation этим API не включаются. Нормативный wire profile —
 [credential revocations](../../docs/credential-revocations.md).
 
 ## Provisioned filter и полнота
@@ -58,9 +59,8 @@ service через query/header. Storage API не проверяет TLS и не
 
 Возвращаемый CredentialRevocationSnapshot — domain value, **не wire response**:
 Epoch, Cursor, RequiresFull, ObservedAt, ValidUntil и owned Items из Target. Его
-нельзя сериализовать как нормативный JSON: будущий adapter обязан использовать
-pinned SDK codec, enforce64KiB и проверить lease перед send. До обновления SDK pin
-новый wire codec в compiled gateway graph отсутствует.
+нельзя сериализовать как нормативный JSON: servicecall adapter использует
+pinned SDK codec, enforce64KiB и проверяет lease перед send.
 
 - Full содержит все permanent relevant tombstones. Никакой локальный TTL, omission
   или restart не снимает отзыв. Нет pagination/partial success.
@@ -119,7 +119,8 @@ policy coverage, clock/file/hash/cursor faults и concurrent reader/writer bound
 Отдельно проверены actual abrupt subprocess commit/reopen, v5→v6 с enabled user
 source/legacy credential history, старые1…4 upgrade tests и DDL rollback.
 
-Endpoint/source-to-network mTLS binding, SDK credential durable store/synchronizer,
+Endpoint/source-to-network mTLS binding реализован отдельно в servicecall.
+SDK credential durable store/synchronizer,
 actual5s native stream termination, runtime source health wiring, authorized
 existing-installation source bootstrap/filter-update и deployment ACL/load/power-loss
-acceptance остаются следующей работой. SDK/template pins и wire/schema не менялись.
+acceptance остаются следующей работой. Wire/schema этим HTTP adapter не меняются.
