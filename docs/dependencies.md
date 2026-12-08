@@ -1,6 +1,6 @@
 # Зависимости транспорта и хранилищ
 
-Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.4. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261205185250-f02d47037dc0` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
+Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.4. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261208184052-68782acc83b5` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
 
 Gateway compiled test inventory хранится в [docs/sbom.cdx.json](sbom.cdx.json) и сверяется `python3 -B tests/verify_sbom.py` из корня на Linux/Windows amd64. В нём закреплены compiled external modules по каждой ОС и Go stdlib; тексты лицензий MIT/BSD-3-Clause находятся в `third-party/`. Это отдельный inventory от transport/storage smoke module и будущего release binary. `go mod verify`, race/vet и vulnerability scan проверяют текущий граф; изменение SDK revision требует синхронного обновления обоих test inventories.
 
@@ -86,10 +86,14 @@ SDK `2e5840a` также уточняет client cancellation fixture: серв�
 stream вместо гонки normal EOF с отменой. Production код SDK между `71d85ca` и
 `2e5840a` идентичен. Root SDK license проверен против скачанного модуля.
 
-Текущий pin `f02d470` добавляет strict credential revocations codec к `2e5840a`.
-Gateway и dependency-test module используют опубликованный
-`v0.0.0-20261205185250-f02d47037dc0`; оба checksum/SBOM обновлены, остальные
-module versions сохранены. Credential GET использует этот codec для preflight
-64KiB, required empty service value и permanent owner tombstones. SDK source и
-service-template/pin этим шагом не меняются; durable SDK credential consumer
-остаётся отдельной работой. MIT license snapshot совпадает со скачанным модулем.
+Текущий SDK pin `68782ac` включает strict credential codec (preflight64KiB,
+required empty service value), отдельные CredentialSQLite и
+CredentialSynchronizer с permanent merge/freshness≤5s, immutable owner filter и
+single actual producer. Explicit credential polling≤2s/Timeout≤2s, static source
+credential hard deadline и generation fence до fetch проверяются против actual
+native gateway GET и durable recipient CheckCredential; source failure требует
+Full, old grant отказан, explicit new grant owner восстанавливается через Full.
+Оба gateway module graphs/checksums/SBOM обновлены синхронно, остальные versions
+сохранены. SDK MIT license unchanged; local replace/go.work не используются.
+Service-template source/pin не меняется. Per-call/renewal/registration consumption
+и actual5s native termination остаются следующей работой.

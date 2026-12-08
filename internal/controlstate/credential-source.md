@@ -120,7 +120,7 @@ policy coverage, clock/file/hash/cursor faults и concurrent reader/writer bound
 source/legacy credential history, старые1…4 upgrade tests и DDL rollback.
 
 Endpoint/source-to-network mTLS binding реализован отдельно в servicecall.
-SDK credential durable store/synchronizer,
-actual5s native stream termination, runtime source health wiring, authorized
+Pinned SDK credential store/synchronizer проверяются против native GET отдельно
+в servicecall. Actual5s native stream termination, runtime source health wiring, authorized
 existing-installation source bootstrap/filter-update и deployment ACL/load/power-loss
 acceptance остаются следующей работой. Wire/schema этим HTTP adapter не меняются.

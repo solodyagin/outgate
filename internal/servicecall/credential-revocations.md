@@ -37,6 +37,8 @@ certificate/grant expiry ограничивают отправку; late callbac
 Shared gateway runtime запрещает foreign/prebound Store и привязывает свой owned
 ControlStore к detached config. Source provisioning, legacy disabled source
 bootstrap и filter-update не выводятся из HTTP запроса. CLI production/development
-этим endpoint не открываются. SDK durable credential store/synchronizer,
-per-call/renewal/registration consumption и actual5s native propagation остаются
-отдельной работой; HTTP integration tests не заявляют такую приёмку.
+этим endpoint не открываются. Pinned SDK CredentialSQLite/CredentialSynchronizer проверяются против actual
+GET с двумя durable DB: Full/Delta/heartbeat, owner filter, permanent retention,
+policy failure→Full recovery, reopen, revoked grant и explicit grant rotation.
+Per-call/renewal/registration consumption и actual5s native propagation остаются
+отдельной работой; fetch/store integration не заявляет такую приёмку.
