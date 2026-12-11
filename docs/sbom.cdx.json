@@ -201,10 +201,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:golang/github.com/solodyagin/outgate-sdk@v0.0.0-20261208184052-68782acc83b5",
+      "bom-ref": "pkg:golang/github.com/solodyagin/outgate-sdk@v0.0.0-20261211195410-1a995fa5889e",
       "name": "github.com/solodyagin/outgate-sdk",
-      "version": "v0.0.0-20261208184052-68782acc83b5",
-      "purl": "pkg:golang/github.com/solodyagin/outgate-sdk@v0.0.0-20261208184052-68782acc83b5",
+      "version": "v0.0.0-20261211195410-1a995fa5889e",
+      "purl": "pkg:golang/github.com/solodyagin/outgate-sdk@v0.0.0-20261211195410-1a995fa5889e",
       "licenses": [
         {
           "license": {
@@ -215,7 +215,7 @@
       "properties": [
         {
           "name": "outgate:go:sum",
-          "value": "h1:0I2lKrVVL41jhyF6Qm13TUKCL6diBRb42p6Hv6RgUy0="
+          "value": "h1:0f5oMZFfuyARb2QCyHHtmHRItHckyr4Gr3oNI4bHyjo="
         },
         {
           "name": "outgate:platform",
@@ -229,10 +229,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:golang/golang.org/x/crypto@v0.59.0",
+      "bom-ref": "pkg:golang/golang.org/x/crypto@v0.60.0",
       "name": "golang.org/x/crypto",
-      "version": "v0.59.0",
-      "purl": "pkg:golang/golang.org/x/crypto@v0.59.0",
+      "version": "v0.60.0",
+      "purl": "pkg:golang/golang.org/x/crypto@v0.60.0",
       "licenses": [
         {
           "license": {
@@ -243,7 +243,7 @@
       "properties": [
         {
           "name": "outgate:go:sum",
-          "value": "h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c="
+          "value": "h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I="
         },
         {
           "name": "outgate:platform",
@@ -257,10 +257,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:golang/golang.org/x/net@v0.63.0",
+      "bom-ref": "pkg:golang/golang.org/x/net@v0.64.0",
       "name": "golang.org/x/net",
-      "version": "v0.63.0",
-      "purl": "pkg:golang/golang.org/x/net@v0.63.0",
+      "version": "v0.64.0",
+      "purl": "pkg:golang/golang.org/x/net@v0.64.0",
       "licenses": [
         {
           "license": {
@@ -271,7 +271,7 @@
       "properties": [
         {
           "name": "outgate:go:sum",
-          "value": "h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0="
+          "value": "h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM="
         },
         {
           "name": "outgate:platform",
@@ -454,8 +454,8 @@
     {
       "type": "library",
       "name": "Go standard library",
-      "version": "1.27.4",
-      "purl": "pkg:generic/go-stdlib@1.27.4",
+      "version": "1.27.5",
+      "purl": "pkg:generic/go-stdlib@1.27.5",
       "licenses": [
         {
           "license": {

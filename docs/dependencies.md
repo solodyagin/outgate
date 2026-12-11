@@ -1,6 +1,6 @@
 # Зависимости транспорта и хранилищ
 
-Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.4. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261208184052-68782acc83b5` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
+Версии закреплены в gateway и отдельном тестовом модуле с Go 1.27.5. Gateway transport boundary подключает опубликованный SDK `v0.0.0-20261211195410-1a995fa5889e` (`quiccontrol`/`quichttp`/`quicsession`/`sessionstate`) и `quic-go v0.65.0` с security pins `x/net`/`x/crypto`. Gateway/SDK ordinary HTTP/3 проверены на реальном mTLS connection; service-side control/readiness/graceful cleanup проверяется совместно с BoundSession. SDK public Client lifecycle/reconnect использует явный Connect callback; встроенный QUIC credential/dial adapter поддерживает static/callback/file snapshots и proactive renewal с bounded drain/actual cleanup; ordinary background ServiceHTTPClient реализован в SDK; NewServiceRequest/discovery helper подключён; Выделенный service listener подключает проверку подписанной доставки/JWT и SQLite replay из SDK. Gateway registration использует явное SDK RenewSecurity и bounded controller с real control/replay health; hard credential/legacy/drain сроки не продлеваются. WebSocket/Hijacker, полный production launcher и Admin mutation publication остаются в работе. [Gateway go.mod](../go.mod), [тестовый go.mod](../tests/dependencies/go.mod), [тестовый go.sum](../tests/dependencies/go.sum).
 
 Gateway compiled test inventory хранится в [docs/sbom.cdx.json](sbom.cdx.json) и сверяется `python3 -B tests/verify_sbom.py` из корня на Linux/Windows amd64. В нём закреплены compiled external modules по каждой ОС и Go stdlib; тексты лицензий MIT/BSD-3-Clause находятся в `third-party/`. Это отдельный inventory от transport/storage smoke module и будущего release binary. `go mod verify`, race/vet и vulnerability scan проверяют текущий граф; изменение SDK revision требует синхронного обновления обоих test inventories.
 
@@ -16,7 +16,7 @@ Gateway compiled test inventory хранится в [docs/sbom.cdx.json](sbom.cd
 
 В будущей конфигурации PostgreSQL приложение задаёт минимальную версию TLS через `TLSConfig.MinVersion`, а `min_protocol_version` pgx относится к версии самого PostgreSQL-протокола. Адаптеру предстоит принимать параметры из проверенной конфигурации gateway и исключать неявные host/fallback и ambient libpq-настройки. Поддерживаемые версии сервера PostgreSQL закрепляются после испытаний с реальными экземплярами. [Настройки pgx](https://pkg.go.dev/github.com/jackc/pgx/v5@v5.13.0/pgconn#ParseConfig).
 
-Первый скан выявил advisories в транзитивных модулях `golang.org/x/net` и `golang.org/x/crypto`. Закреплены обновлённые версии `v0.63.0` и `v0.59.0` соответственно. Повторный `govulncheck` для тестового кода с целями Linux и Windows amd64 завершился без находок. [Go advisory для x/net](https://pkg.go.dev/vuln/GO-2026-6866), [Go advisory для x/crypto](https://pkg.go.dev/vuln/GO-2026-6355).
+Первый скан выявил advisories в транзитивных модулях `golang.org/x/net` и `golang.org/x/crypto`. Закреплены обновлённые версии `v0.64.0` и `v0.60.0` соответственно. Повторный `govulncheck` для тестового кода с целями Linux и Windows amd64 завершился без находок. [Go advisory для x/net](https://pkg.go.dev/vuln/GO-2026-6866), [Go advisory для x/crypto](https://pkg.go.dev/vuln/GO-2026-6355).
 
 ## Воспроизведение
 
@@ -39,7 +39,7 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -test ./...
 
 Startup config validation использует эти три новых compiled modules; существующий `x/text`
 остаётся на закреплённом pin. Тексты лицензий добавлены в `docs/third-party`, gateway
-SBOM обновлён для Linux/Windows amd64. Go 1.27.4 race/vet и Windows build/test compile
+SBOM обновлён для Linux/Windows amd64. Go 1.27.5 race/vet и Windows build/test compile
 проверяются вместе с gateway; отдельный transport/storage smoke module не импортирует
 config и не меняет свой inventory. В текущей сессии `govulncheck v1.10.0 -test
 ./internal/config ./docs` на Linux не обнаружил уязвимостей; это результат проверки
@@ -86,7 +86,7 @@ SDK `2e5840a` также уточняет client cancellation fixture: серв�
 stream вместо гонки normal EOF с отменой. Production код SDK между `71d85ca` и
 `2e5840a` идентичен. Root SDK license проверен против скачанного модуля.
 
-Текущий SDK pin `68782ac` включает strict credential codec (preflight64KiB,
+SDK `68782ac` добавил strict credential codec (preflight64KiB,
 required empty service value), отдельные CredentialSQLite и
 CredentialSynchronizer с permanent merge/freshness≤5s, immutable owner filter и
 single actual producer. Explicit credential polling≤2s/Timeout≤2s, static source
@@ -95,5 +95,18 @@ native gateway GET и durable recipient CheckCredential; source failure треб
 Full, old grant отказан, explicit new grant owner восстанавливается через Full.
 Оба gateway module graphs/checksums/SBOM обновлены синхронно, остальные versions
 сохранены. SDK MIT license unchanged; local replace/go.work не используются.
-Service-template source/pin не меняется. Per-call/renewal/registration consumption
+ Per-call/renewal/registration consumption
 и actual5s native termination остаются следующей работой.
+
+Обновление безопасности от 2026-12-11: Go 1.27.5 и x/net v0.64.0 заменяют
+уязвимые Go 1.27.4 и x/net v0.63.0. Исправленные версии подтверждены
+[Go vulnerability DB (GO-2026-7052)](https://vuln.go.dev/ID/GO-2026-7052.json).
+Стандартная библиотека обновлена вместе с компилятором, SBOM и уведомлением
+о лицензии. Требования x/net также повышают x/crypto до v0.60.0; прочие версии
+сохранены. Wire- и SQL-контракты этим обновлением не меняются.
+
+Текущий SDK pin `1a995fa` включает incoming credential binder `dcc8264` и
+обновление security baseline. Gateway продолжает использовать существующие
+explicit authority callbacks; установка нового pin не добавляет credential
+проверки в registration или signed runtime автоматически. Оба module graphs
+используют одну опубликованную revision, MIT notice сверён со скачанным модулем.
