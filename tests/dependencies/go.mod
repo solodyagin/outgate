@@ -6,7 +6,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/quic-go/quic-go v0.65.0
-	github.com/solodyagin/outgate-sdk v0.0.0-20261213092856-941edb576615
+	github.com/solodyagin/outgate-sdk v0.0.0-20261213094659-06f7c54fa6c6
 	modernc.org/sqlite v1.62.0
 )
 
