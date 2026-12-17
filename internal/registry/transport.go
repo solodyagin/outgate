@@ -47,6 +47,28 @@ func (r *Registry) CanDispatch(session *Session) error {
 	return r.canDispatch(session)
 }
 
+// OutgoingRole observes the role of a live, ready transport without selecting
+// a route, advancing round robin, or changing the stored primary.
+func (r *Registry) OutgoingRole(serviceID, instance, version string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	session := r.sessions[instance]
+	if session == nil || session.info.ServiceID != serviceID || session.info.Version != version {
+		return "", ErrClosedSession
+	}
+	if err := r.canDispatch(session); err != nil {
+		return "", err
+	}
+	s := r.services[serviceID]
+	if s.config.ActivePassive == nil {
+		return "round_robin", nil
+	}
+	if choosePrimary(s.versions[version], s.config.ActivePassive, version, r.now()) == session {
+		return "primary", nil
+	}
+	return "standby", nil
+}
+
 func (r *Registry) canDispatch(session *Session) error {
 	if r.publicationBlocked {
 		return ErrPublicationUnavailable

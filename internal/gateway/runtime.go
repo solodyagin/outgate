@@ -44,6 +44,9 @@ type Config struct {
 	// presence of a cached key. Successful assertions expire within five seconds.
 	// All external callbacks must honor their context.
 	KeyHealth func(context.Context) (time.Time, error)
+	// OutgoingPublications enables periodic export to explicitly provisioned
+	// service-template authority feeds. A nil slice starts no publishers.
+	OutgoingPublications []OutgoingPublication
 }
 
 // Runtime owns both ingress listeners and one pair of provisioned stores.
@@ -67,6 +70,9 @@ type Runtime struct {
 	forceOnce                      sync.Once
 	force                          chan struct{}
 	closeErr                       error
+	outgoing                       *outgoingPublicationSource
+	publications                   []OutgoingPublication
+	stopPublications               context.CancelFunc
 }
 
 type tunnelOwner interface {
@@ -167,7 +173,17 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	}
 	server.TLSConfig.MaxVersion = server.TLSConfig.MinVersion
 	server.TLSConfig.SessionTicketsDisabled = true
-	return newRuntime(tunnel, server, config.Connections, config.MaxRequests), nil
+	runtime := newRuntime(tunnel, server, config.Connections, config.MaxRequests)
+	runtime.outgoing = &outgoingPublicationSource{
+		store: tunnel.ControlStore(), routes: tunnel.Routes(), keys: config.State.Keys, health: config.Tunnel.AdditionalSecurity,
+		authorities: slices.Clone(s.AllowedAuthorities), callers: maps.Clone(config.State.Callers),
+		delegated: config.State.CheckUser != nil && (s.Issuer != nil || s.ManagedIssuer != nil),
+	}
+	if !runtime.outgoing.validPublications(config.OutgoingPublications) {
+		return fail(ErrOutgoingPublication)
+	}
+	runtime.publications = slices.Clone(config.OutgoingPublications)
+	return runtime, nil
 }
 
 func withRenewalHealth(config servicecall.Config, security func(context.Context) (time.Time, error)) servicecall.Config {
@@ -365,6 +381,14 @@ func (r *Runtime) Serve(listener net.Listener, packet net.PacketConn) error {
 	r.started = true
 	r.listener = limited
 	r.packet = packet
+	if len(r.publications) > 0 {
+		var publications context.Context
+		publications, r.stopPublications = context.WithCancel(context.Background())
+		for _, config := range r.publications {
+			r.handlers.Add(1)
+			go r.runOutgoingPublication(publications, config)
+		}
+	}
 	r.mu.Unlock()
 	type serveResult struct {
 		err  error
@@ -410,6 +434,9 @@ func (r *Runtime) beginShutdown(graceful bool, deadline time.Time) {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		r.stopping = true
+		if r.stopPublications != nil {
+			r.stopPublications()
+		}
 		started, listener := r.started, r.listener
 		r.mu.Unlock()
 		handlersDone := make(chan struct{})
