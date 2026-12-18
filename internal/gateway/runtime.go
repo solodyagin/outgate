@@ -70,6 +70,8 @@ type Runtime struct {
 	forceOnce                      sync.Once
 	force                          chan struct{}
 	closeErr                       error
+	routes                         *registry.Registry
+	publicResolve                  func(context.Context, registry.Decision, string, string) (http.RoundTripper, error)
 	outgoing                       *outgoingPublicationSource
 	publications                   []OutgoingPublication
 	stopPublications               context.CancelFunc
@@ -139,6 +141,14 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 		}
 		return deadline, nil
 	}
+	outgoing := &outgoingPublicationSource{
+		keys: config.State.Keys, health: config.Tunnel.AdditionalSecurity,
+		authorities: slices.Clone(s.AllowedAuthorities), callers: maps.Clone(config.State.Callers),
+		delegated: config.State.CheckUser != nil && (s.Issuer != nil || s.ManagedIssuer != nil),
+	}
+	if !outgoing.validPublications(ctx, config.OutgoingPublications, config.Tunnel.Control.Epoch, config.Tunnel.Replay.Epoch) {
+		return nil, ErrOutgoingPublication
+	}
 	tunnel, err := quictunnel.OpenSQLiteRuntime(ctx, config.Tunnel, config.TunnelLimits)
 	if err != nil {
 		return nil, err
@@ -174,14 +184,16 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	server.TLSConfig.MaxVersion = server.TLSConfig.MinVersion
 	server.TLSConfig.SessionTicketsDisabled = true
 	runtime := newRuntime(tunnel, server, config.Connections, config.MaxRequests)
-	runtime.outgoing = &outgoingPublicationSource{
-		store: tunnel.ControlStore(), routes: tunnel.Routes(), keys: config.State.Keys, health: config.Tunnel.AdditionalSecurity,
-		authorities: slices.Clone(s.AllowedAuthorities), callers: maps.Clone(config.State.Callers),
-		delegated: config.State.CheckUser != nil && (s.Issuer != nil || s.ManagedIssuer != nil),
-	}
-	if !runtime.outgoing.validPublications(config.OutgoingPublications) {
-		return fail(ErrOutgoingPublication)
-	}
+	runtime.routes = tunnel.Routes()
+	runtime.publicResolve = publicResolver(tunnel.ControlStore(), func(session *registry.Session) (publicTransport, error) {
+		bound, err := tunnel.Session(session)
+		if err != nil {
+			return nil, err
+		}
+		return bound, nil
+	})
+	outgoing.store, outgoing.routes = tunnel.ControlStore(), runtime.routes
+	runtime.outgoing = outgoing
 	runtime.publications = slices.Clone(config.OutgoingPublications)
 	return runtime, nil
 }

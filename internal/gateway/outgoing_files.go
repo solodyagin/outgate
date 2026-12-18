@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -96,7 +97,13 @@ func validOutgoingFiles(c OutgoingPublication) bool {
 		return false
 	}
 	directory, checkpoint, err := resolveOutgoingPaths(c.Directory, c.Checkpoint)
-	return err == nil && checkpointOutside(directory, checkpoint)
+	return err == nil && checkpointOutside(directory, checkpoint) &&
+		validOutgoingDirectory(directory) && validOutgoingDirectory(filepath.Dir(checkpoint))
+}
+
+func validOutgoingDirectory(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir() && (runtime.GOOS != "linux" || info.Mode().Perm()&0022 == 0)
 }
 
 func resolveOutgoingPaths(directory, checkpoint string) (string, string, error) {

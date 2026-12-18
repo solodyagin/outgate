@@ -12,8 +12,8 @@ import (
 
 var errMountResponse = errors.New("outgate: unsafe mount response headers")
 
-// rewriteMountResponse touches headers only. In particular it never reads Body.
-func rewriteMountResponse(prefix, rawURI string, response *http.Response) error {
+// RewriteMountResponse touches headers only. In particular it never reads Body.
+func RewriteMountResponse(prefix, rawURI string, response *http.Response) error {
 	normalized, err := v1.NormalizePrefix(prefix)
 	path, pathErr := v1.DecodeRoutePath(rawURI)
 	if err != nil || normalized != prefix || pathErr != nil || !v1.MatchesPrefix(prefix, path) {

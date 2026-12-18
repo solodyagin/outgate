@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -66,6 +67,7 @@ type outgoingRule struct {
 	Method    string `json:"method"`
 	Prefix    string `json:"prefix"`
 	Delegated bool   `json:"delegated,omitempty"`
+	Discovery bool   `json:"discovery,omitempty"`
 	Deny      bool   `json:"deny,omitempty"`
 }
 
@@ -112,14 +114,18 @@ func (s *outgoingPublicationSource) valid(c OutgoingPublication) bool {
 		peeridentity.ValidID(c.Instance, 128) && peeridentity.ValidID(c.GatewayOwner, 64) && peeridentity.ValidID(c.SigningKeyID, 128)
 }
 
-func (s *outgoingPublicationSource) validPublications(configs []OutgoingPublication) bool {
-	if len(configs) > 256 {
+func (s *outgoingPublicationSource) validPublications(ctx context.Context, configs []OutgoingPublication, controlEpoch, replayEpoch [32]byte) bool {
+	if len(configs) == 0 {
+		return true
+	}
+	if ctx == nil || s.keys == nil || len(configs) > 256 {
 		return false
 	}
 	type files struct{ directory, checkpoint string }
 	paths := make([]files, 0, len(configs))
+	epochs := map[[32]byte]bool{controlEpoch: true, replayEpoch: true}
 	for _, c := range configs {
-		if !s.valid(c) || !validOutgoingFiles(c) {
+		if ctx.Err() != nil || epochs[c.Epoch] || !s.valid(c) || !validOutgoingFiles(c) {
 			return false
 		}
 		if _, err := readOutgoingCheckpoint(c); err != nil {
@@ -130,13 +136,19 @@ func (s *outgoingPublicationSource) validPublications(configs []OutgoingPublicat
 			return false
 		}
 		for _, other := range paths {
-			if directory == other.directory || checkpoint == other.checkpoint || !checkpointOutside(other.directory, checkpoint) || !checkpointOutside(directory, other.checkpoint) {
+			if !checkpointOutside(other.checkpoint, checkpoint) || !checkpointOutside(other.directory, directory) || !checkpointOutside(directory, other.directory) ||
+				!checkpointOutside(other.directory, checkpoint) || !checkpointOutside(directory, other.checkpoint) {
 				return false
 			}
 		}
+		key, err := s.keys(ctx, httpsig.Call, c.Caller, c.SigningKeyID)
+		if err != nil || !usableOutgoingKey(key, c.SigningKeyID) {
+			return false
+		}
+		epochs[c.Epoch] = true
 		paths = append(paths, files{directory, checkpoint})
 	}
-	return true
+	return ctx.Err() == nil
 }
 
 func (r *Runtime) runOutgoingPublication(ctx context.Context, config OutgoingPublication) {
@@ -215,7 +227,13 @@ func outgoingRules(access controlstate.AccessSnapshot, caller string, delegated 
 		if policy.Caller != caller {
 			continue
 		}
-		targets[policy.Target] = true
+		if !targets[policy.Target] {
+			targets[policy.Target] = true
+			rules = append(rules, outgoingRule{Target: policy.Target, Method: http.MethodGet, Discovery: true})
+			if len(rules) > 256 {
+				return nil, ErrOutgoingPublication
+			}
+		}
 		for _, prefix := range policy.Paths {
 			for _, method := range policy.Methods {
 				if !outgoingMethod(method) {

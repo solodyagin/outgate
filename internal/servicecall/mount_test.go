@@ -31,7 +31,7 @@ func TestMountLocations(t *testing.T) {
 	} {
 		t.Run(tc.uri+"->"+tc.location, func(t *testing.T) {
 			response := &http.Response{Header: http.Header{"Location": {tc.location}}}
-			must(t, rewriteMountResponse(tc.prefix, tc.uri, response))
+			must(t, RewriteMountResponse(tc.prefix, tc.uri, response))
 			if got := response.Header.Get("Location"); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
@@ -41,7 +41,7 @@ func TestMountLocations(t *testing.T) {
 		t.Run("reject:"+location, func(t *testing.T) {
 			response := &http.Response{Header: http.Header{"Location": {location}, "Set-Cookie": {"a=b; Path=/"}}}
 			before := response.Header.Clone()
-			if rewriteMountResponse("/api", "/api/items", response) == nil {
+			if RewriteMountResponse("/api", "/api/items", response) == nil {
 				t.Fatal("unsafe Location accepted")
 			}
 			if !reflect.DeepEqual(before, response.Header) {
@@ -50,7 +50,7 @@ func TestMountLocations(t *testing.T) {
 		})
 	}
 	response := &http.Response{Header: http.Header{"Location": {"/one", "/two"}}}
-	if rewriteMountResponse("/api", "/api", response) == nil {
+	if RewriteMountResponse("/api", "/api", response) == nil {
 		t.Fatal("ambiguous Location accepted")
 	}
 }
@@ -68,14 +68,14 @@ func TestMountCookiesPreserveAttributes(t *testing.T) {
 		cookies[2], cookies[3], cookies[4], "two=x; Path=/api/v1; Path=/api/v1/child", "spaced=x; Path= /api/v1  ; Secure",
 	}
 	response := &http.Response{Header: http.Header{"Set-Cookie": cookies, "Link": {"</asset>"}, "Refresh": {"0; url=/login"}}}
-	must(t, rewriteMountResponse("/api/v1", "/api/v1", response))
+	must(t, RewriteMountResponse("/api/v1", "/api/v1", response))
 	if !reflect.DeepEqual(response.Header.Values("Set-Cookie"), want) {
 		t.Fatal(response.Header)
 	}
 	if response.Header.Get("Link") != "</asset>" || response.Header.Get("Refresh") != "0; url=/login" {
 		t.Fatal("unrelated headers changed")
 	}
-	must(t, rewriteMountResponse("/", "/", response))
+	must(t, RewriteMountResponse("/", "/", response))
 	if !reflect.DeepEqual(response.Header.Values("Set-Cookie"), want) {
 		t.Fatal("root changed cookie paths")
 	}

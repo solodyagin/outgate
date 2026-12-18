@@ -58,6 +58,7 @@ type Replay interface {
 }
 
 type Config struct {
+	discovery             *stateAdmission             // installed by BindStateAdmission
 	SessionRevocations    *SessionRevocationConfig    // explicit issuer POST; nil keeps404
 	CredentialRevocations *CredentialRevocationConfig // explicit credential GET scope; nil rejects scope
 	Revocations           *RevocationConfig           // explicit authenticated user snapshot endpoint; nil keeps404
@@ -190,7 +191,7 @@ func NewServer(config Config) (*http.Server, error) {
 	}
 	var owners *handlerOwners
 	var connContext func(context.Context, net.Conn) context.Context
-	if config.Renewal != nil || revocations != nil || credentialRevocations != nil || publications != nil {
+	if config.discovery != nil || config.Renewal != nil || revocations != nil || credentialRevocations != nil || publications != nil {
 		owners = newHandlerOwners()
 		connContext = func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, ingressConnectionKey{}, conn)
@@ -213,16 +214,25 @@ func NewServer(config Config) (*http.Server, error) {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	now := time.Now()
+	discovery := h.config.discovery != nil && req.URL != nil && v1.MatchesPrefix("/outgate/discovery", req.URL.Path)
 	peer, ok := verifiedPeer(req.TLS, h.config.TrustDomain, now)
 	if !ok {
 		if h.publications != nil && canonicalSessionPath(req) {
 			sessionError(w, req, 401, "unauthenticated")
 			return
 		}
+		if discovery {
+			rejectRead(w, req, http.StatusUnauthorized)
+			return
+		}
 		rejectRequest(w, req, http.StatusUnauthorized)
 		return
 	}
 	if _, allowed := h.authorities[req.Host]; !allowed {
+		if discovery {
+			rejectRead(w, req, http.StatusMisdirectedRequest)
+			return
+		}
 		rejectRequest(w, req, http.StatusMisdirectedRequest)
 		return
 	}
@@ -232,8 +242,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	meta, fields, err := requestMetadata(req)
 	if err != nil {
-		if (h.revocations != nil || h.credentialRevocations != nil) && req.URL != nil && req.URL.Path == "/outgate/revocations" && req.URL.RawPath == "" {
-			revocationReject(w, req, http.StatusBadRequest)
+		if discovery || (h.revocations != nil || h.credentialRevocations != nil) && req.URL != nil && req.URL.Path == "/outgate/revocations" && req.URL.RawPath == "" {
+			rejectRead(w, req, http.StatusBadRequest)
 			return
 		}
 
@@ -243,7 +253,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	path, _ := v1.DecodeRoutePath(meta.RawURI) // metadata validation already checked it
 	if path == "/outgate/revocations" && req.URL.Path == path && req.URL.RawPath == "" && (h.revocations != nil || h.credentialRevocations != nil) {
 		if len(req.URL.RawQuery) > 512 {
-			revocationReject(w, req, http.StatusBadRequest)
+			rejectRead(w, req, http.StatusBadRequest)
 			return
 		}
 		endpoint := h.revocations
@@ -251,14 +261,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			endpoint = h.credentialRevocations
 		}
 		if endpoint == nil {
-			revocationReject(w, req, http.StatusBadRequest)
+			rejectRead(w, req, http.StatusBadRequest)
 			return
 		}
 		endpoint.serve(w, req, peer, fields.Get("X-Outgate-Deployment-Grant-Id"))
 		return
 	}
 	if v1.MatchesPrefix("/outgate/session-revocations", path) {
-		revocationReject(w, req, http.StatusNotFound)
+		rejectRead(w, req, http.StatusNotFound)
+		return
+	}
+	if discovery {
+		h.serveDiscovery(w, req, peer, fields.Get("X-Outgate-Deployment-Grant-Id"))
 		return
 	}
 	if v1.MatchesPrefix("/outgate/discovery", path) || v1.MatchesPrefix("/outgate/revocations", path) {
@@ -504,7 +518,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				if err := h.config.RewriteResponse(route, response); err != nil {
 					return err
 				}
-			} else if err := rewriteMountResponse(route.Prefix, meta.RawURI, response); err != nil {
+			} else if err := RewriteMountResponse(route.Prefix, meta.RawURI, response); err != nil {
 				return err
 			}
 		}

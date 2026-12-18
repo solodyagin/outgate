@@ -153,7 +153,7 @@ func parseScopedRevocationQuery(raw, scope string) (*uint64, [32]byte, error) {
 	return &after, epoch, nil
 }
 
-func revocationReject(w http.ResponseWriter, r *http.Request, status int) {
+func rejectRead(w http.ResponseWriter, r *http.Request, status int) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.ProtoMajor == 1 {
 		w.Header().Set("Connection", "close")
@@ -165,7 +165,7 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		revocationReject(w, r, http.StatusMethodNotAllowed)
+		rejectRead(w, r, http.StatusMethodNotAllowed)
 		return
 	}
 	count := 0
@@ -173,37 +173,37 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		count += len(values)
 	}
 	if count > 100 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || r.Header.Get("Expect") != "" {
-		revocationReject(w, r, http.StatusBadRequest)
+		rejectRead(w, r, http.StatusBadRequest)
 		return
 	}
 	after, epoch, err := parseScopedRevocationQuery(r.URL.RawQuery, e.scope)
 	if err != nil {
-		revocationReject(w, r, http.StatusBadRequest)
+		rejectRead(w, r, http.StatusBadRequest)
 		return
 	}
 	if len(grantID) < 22 || len(grantID) > 128 {
-		revocationReject(w, r, http.StatusForbidden)
+		rejectRead(w, r, http.StatusForbidden)
 		return
 	}
 	grantBytes, err := base64.RawURLEncoding.Strict().DecodeString(grantID)
 	if err != nil || len(grantBytes) < 16 || base64.RawURLEncoding.EncodeToString(grantBytes) != grantID {
-		revocationReject(w, r, http.StatusForbidden)
+		rejectRead(w, r, http.StatusForbidden)
 		return
 	}
 	caller := e.callers[peer.ServiceID]
 	if caller == nil {
-		revocationReject(w, r, http.StatusForbidden)
+		rejectRead(w, r, http.StatusForbidden)
 		return
 	}
 	if !e.global.take(time.Now()) || !caller.take(time.Now()) {
-		revocationReject(w, r, http.StatusTooManyRequests)
+		rejectRead(w, r, http.StatusTooManyRequests)
 		return
 	}
 	select {
 	case e.slots <- struct{}{}:
 		defer func() { <-e.slots }()
 	default:
-		revocationReject(w, r, http.StatusTooManyRequests)
+		rejectRead(w, r, http.StatusTooManyRequests)
 		return
 	}
 	deadline := earliest(time.Now().Add(e.timeout), peer.Certificate.NotAfter)
@@ -211,12 +211,12 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 	defer cancel()
 	controller := http.NewResponseController(w)
 	if controller.SetWriteDeadline(deadline) != nil {
-		revocationReject(w, r, http.StatusServiceUnavailable)
+		rejectRead(w, r, http.StatusServiceUnavailable)
 		return
 	}
 	defer controller.SetWriteDeadline(time.Time{})
 	if controller.SetReadDeadline(deadline) != nil {
-		revocationReject(w, r, http.StatusServiceUnavailable)
+		rejectRead(w, r, http.StatusServiceUnavailable)
 		return
 	}
 	defer controller.SetReadDeadline(time.Time{})
@@ -226,7 +226,7 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		var probe [1]byte
 		n, readErr := io.ReadFull(r.Body, probe[:])
 		if n != 0 || readErr != io.EOF {
-			revocationReject(w, r, http.StatusBadRequest)
+			rejectRead(w, r, http.StatusBadRequest)
 			return
 		}
 	}
@@ -282,7 +282,7 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		if errors.Is(err, controlstate.ErrDenied) || errors.Is(err, ErrForbidden) {
 			status = http.StatusForbidden
 		}
-		revocationReject(w, r, status)
+		rejectRead(w, r, status)
 	}
 	admissionUntil, err := check()
 	if err != nil {
@@ -306,11 +306,11 @@ func (e *revocationEndpoint) serve(w http.ResponseWriter, r *http.Request, peer 
 		until = earliest(until, validUntil)
 	}
 	if ctx.Err() != nil || !time.Now().Before(until) {
-		revocationReject(w, r, http.StatusServiceUnavailable)
+		rejectRead(w, r, http.StatusServiceUnavailable)
 		return
 	}
 	if controller.SetWriteDeadline(until) != nil {
-		revocationReject(w, r, http.StatusServiceUnavailable)
+		rejectRead(w, r, http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

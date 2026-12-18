@@ -68,6 +68,7 @@ func BindStateAdmission(config Config, state StateConfig) (Config, error) {
 	}
 	admission.config.Callers = nil // retain only the private fixed-size bucket map
 	resolve := config.Resolve
+	config.discovery = admission
 	config.Authenticate = admission.authenticate
 	config.Authorize = admission.authorize
 	config.Revalidate = admission.revalidate

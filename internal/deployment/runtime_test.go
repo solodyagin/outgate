@@ -2,6 +2,10 @@ package deployment
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,7 +19,7 @@ import (
 
 // State, security, transport and shared resources come from the same YAML.
 // Explicit installation evidence/reservations are supplied by this harness.
-func TestSecurityBindingOpensRealSharedRuntime(t *testing.T) {
+func TestSharedIngressPlanOpensProvisionedRuntime(t *testing.T) {
 	_, v := fixture(t)
 	caller := obj(obj(obj(v, "interservice"), "callers"), "my-service")
 	recipient := obj(obj(obj(v, "interservice"), "recipients"), "reports-service")
@@ -27,8 +31,11 @@ func TestSecurityBindingOpensRealSharedRuntime(t *testing.T) {
 	access["policies"] = []any{map[string]any{"caller": "api", "target": "api", "paths": []any{"/api"}, "methods": []any{"GET"}, "allow_background": true, "allow_user_context": false}}
 	obj(obj(v, "storage"), "control")["path"] = filepath.Join(t.TempDir(), "control.db")
 	obj(obj(v, "storage"), "replay")["path"] = filepath.Join(t.TempDir(), "replay.db")
+	publicTLS := obj(obj(v, "server"), "tls")
+	serviceTLS := obj(obj(v, "tunnel"), "tls")
+	publicTLS["cert_file"], publicTLS["key_file"] = serviceTLS["cert_file"], serviceTLS["key_file"]
+	obj(v, "upstream")["ca_file"] = caFile(t, newCA(t, nil))
 	doc := document(t, v)
-	sources := load(t, doc)
 	statePlan, err := PlanSQLiteState(doc, installation())
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +49,46 @@ func TestSecurityBindingOpensRealSharedRuntime(t *testing.T) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+	feed := gateway.OutgoingPublication{Caller: "api", Instance: "instance-1", GatewayOwner: "gateway",
+		Origin: "https://gateway.example.com:9443", SigningKeyID: "my-call-1", Epoch: [32]byte{7},
+		Checkpoint: filepath.Join(t.TempDir(), "checkpoint.json"), Directory: t.TempDir()}
+	input := SharedIngressInputs{State: installation(), Transport: transportReservations(), TCPConnectionBytes: 65536,
+		TunnelNames: []string{"tunnel.example.com"}, SigningKeysNotAfter: time.Now().Add(time.Hour),
+		OutgoingPublications: []gateway.OutgoingPublication{feed}}
+	plan, err := PlanSharedIngress(doc, input)
+	check(err)
+	if quic, service, err := plan.Addresses(); err != nil || quic == "" || service == "" {
+		t.Fatal("startup plan did not retain listener addresses", err)
+	}
+	if _, _, err = plan.Open(t.Context(), gateway.Config{}); !errors.Is(err, gateway.ErrOutgoingPublication) {
+		t.Fatal("startup accepted an unprovisioned checkpoint", err)
+	}
+	if _, err = os.Stat(feed.Checkpoint); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("startup created a checkpoint", err)
+	}
+	check(os.Chmod(filepath.Dir(feed.Checkpoint), 0750))
+	check(os.Chmod(feed.Directory, 0750))
+	check(gateway.InitializeOutgoingCheckpoint(feed))
+	for _, edit := range []func(*gateway.OutgoingPublication){
+		func(c *gateway.OutgoingPublication) { c.Epoch = input.State.ControlEpoch },
+		func(c *gateway.OutgoingPublication) { c.Epoch = input.State.ReplayEpoch },
+		func(c *gateway.OutgoingPublication) { c.SigningKeyID = "unprovisioned-key" },
+	} {
+		invalid := feed
+		edit(&invalid)
+		if invalid.Epoch != feed.Epoch {
+			invalid.Checkpoint = filepath.Join(t.TempDir(), "checkpoint.json")
+			check(os.Chmod(filepath.Dir(invalid.Checkpoint), 0750))
+			check(gateway.InitializeOutgoingCheckpoint(invalid))
+		}
+		invalidInput := input
+		invalidInput.OutgoingPublications = []gateway.OutgoingPublication{invalid}
+		invalidPlan, err := PlanSharedIngress(doc, invalidInput)
+		check(err)
+		if _, _, err = invalidPlan.Open(t.Context(), gateway.Config{}); !errors.Is(err, gateway.ErrOutgoingPublication) {
+			t.Fatal("startup accepted invalid feed evidence", err)
 		}
 	}
 	check(controlstate.Initialize(t.Context(), control))
@@ -59,24 +106,25 @@ func TestSecurityBindingOpensRealSharedRuntime(t *testing.T) {
 	check(store.Close())
 	replayConfig := components.Replay
 	check(replay.InitializeSQLite(t.Context(), replayConfig))
-	transportPlan, err := PlanQUICTransport(doc, transportReservations())
+	// Changing the caller's input cannot replace the feed held by the plan.
+	input.OutgoingPublications[0].SigningKeyID = "unprovisioned-key"
+	runtime, sources, err := plan.Open(t.Context(), gateway.Config{})
 	check(err)
-	base, err := transportPlan.Bind(gateway.Config{})
+	public, err := OpenPublicFrontend(t.Context(), doc, runtime)
 	check(err)
-	base, err = BindRequestResources(doc, base)
-	check(err)
-	base, err = BindStreamResources(doc, base)
-	check(err)
-	base, err = BindHTTPPolicy(doc, base)
-	check(err)
-	base, err = BindSharedResources(doc, base, 65536)
-	check(err)
-	base, err = statePlan.Bind(base)
-	check(err)
-	bound, err := sources.Bind(base)
-	check(err)
-	runtime, err := gateway.OpenSQLiteRuntime(t.Context(), bound)
-	check(err)
+	if public.Addr != ":8443" || public.TLSConfig == nil || public.Handler == nil {
+		t.Fatal("public HTTPS listener was not prepared from the launch document")
+	}
+	// Handler calls use real readiness and may not reach the SPA while the
+	// shared runtime is still in its replay recovery barrier.
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = "gateway.example.com:8443"
+	req.TLS = &tls.ConnectionState{}
+	recorder := httptest.NewRecorder()
+	public.Handler.ServeHTTP(recorder, req)
+	if recorder.Code != 503 {
+		t.Fatal("public listener bypassed shared readiness", recorder.Code)
+	}
 	// Construction uses real, provisioned SQLite stores and exact key mappings.
 	// No 120s replay warmup is skipped, and no signed business exchange is claimed.
 	if runtime.Ready(t.Context()) == nil {

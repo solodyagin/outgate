@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	v1 "github.com/solodyagin/outgate-sdk/protocol/v1"
 )
 
 // HTTPPolicy bounds exchange time and body bytes; security/context deadlines always win.
@@ -92,7 +94,7 @@ type ingressHandler struct {
 }
 
 func (h *ingressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL != nil && (r.URL.Path == "/outgate/revocations" || strings.HasPrefix(r.URL.Path, "/outgate/revocations/") || r.URL.Path == "/outgate/session-revocations" || strings.HasPrefix(r.URL.Path, "/outgate/session-revocations/")) {
+	if r.URL != nil && (v1.MatchesPrefix("/outgate/discovery", r.URL.Path) || r.URL.Path == "/outgate/revocations" || strings.HasPrefix(r.URL.Path, "/outgate/revocations/") || r.URL.Path == "/outgate/session-revocations" || strings.HasPrefix(r.URL.Path, "/outgate/session-revocations/")) {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	rejectIngress := func(status int, code string) {

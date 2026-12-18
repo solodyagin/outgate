@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +62,15 @@ func TestOutgoingPublicationFromDurableState(t *testing.T) {
 	check(t, err)
 	config := OutgoingPublication{Caller: "api", Instance: "one", GatewayOwner: "gateway", Origin: "https://gateway.test", SigningKeyID: "call-1",
 		Epoch: [32]byte{7}, Checkpoint: filepath.Join(t.TempDir(), "head.json"), Directory: t.TempDir()}
+	check(t, os.Chmod(filepath.Dir(config.Checkpoint), 0750))
+	check(t, os.Chmod(config.Directory, 0750))
+	if runtime.GOOS == "linux" {
+		check(t, os.Chmod(config.Directory, 0770))
+		if err := InitializeOutgoingCheckpoint(config); !errors.Is(err, ErrOutgoingPublication) {
+			t.Fatal("publisher accepted a group-writable evidence directory", err)
+		}
+		check(t, os.Chmod(config.Directory, 0750))
+	}
 	check(t, InitializeOutgoingCheckpoint(config))
 	if err := InitializeOutgoingCheckpoint(config); !errors.Is(err, ErrOutgoingPublication) {
 		t.Fatal("initialization overwrote the independent checkpoint", err)
@@ -94,7 +104,7 @@ func TestOutgoingPublicationFromDurableState(t *testing.T) {
 	digest := sha256.Sum256(data)
 	var evidence outgoingEvidence
 	check(t, json.Unmarshal(data, &evidence))
-	if head.Revision != 1 || hex.EncodeToString(digest[:]) != head.SHA256 || evidence.GrantID != issued.Record.GrantID || evidence.Serial != "1" || evidence.SPKI != spki || evidence.Generation != 1 || evidence.Role != "round_robin" || len(evidence.Rules) != 1 || bytes.Contains(data, []byte(issued.DeploymentGrant)) || bytes.Contains(data, secret) {
+	if head.Revision != 1 || hex.EncodeToString(digest[:]) != head.SHA256 || evidence.GrantID != issued.Record.GrantID || evidence.Serial != "1" || evidence.SPKI != spki || evidence.Generation != 1 || evidence.Role != "round_robin" || len(evidence.Rules) != 2 || evidence.Rules[0] != (outgoingRule{Target: "api", Method: "GET", Discovery: true}) || bytes.Contains(data, []byte(issued.DeploymentGrant)) || bytes.Contains(data, secret) {
 		t.Fatal("incorrect or sensitive evidence published")
 	}
 	_, err = source.store.ReplaceAccess(t.Context(), change(), controlstate.AccessSnapshot{})
@@ -157,7 +167,7 @@ func TestOutgoingRulesPreserveInternalOnlyDenial(t *testing.T) {
 	}
 	rules, err := outgoingRules(access, "api", false)
 	check(t, err)
-	if len(rules) != 2 || rules[0] != (outgoingRule{Target: "target", Method: "GET", Prefix: "/api"}) || rules[1] != (outgoingRule{Target: "target", Method: "GET", Prefix: "/api/private", Deny: true}) {
+	if len(rules) != 3 || rules[0] != (outgoingRule{Target: "target", Method: "GET", Discovery: true}) || rules[1] != (outgoingRule{Target: "target", Method: "GET", Prefix: "/api"}) || rules[2] != (outgoingRule{Target: "target", Method: "GET", Prefix: "/api/private", Deny: true}) {
 		t.Fatal("compiled policy changed allow or deny scope")
 	}
 }

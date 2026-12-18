@@ -68,9 +68,9 @@ context возвращает ошибку, сохраняя ownership; cleanup �
 вызвать Stop/Shutdown после своих store users. Rejected Serve сохраняет caller
 ownership sockets, включая shutdown до первого Serve.
 
-Deployment launcher, browser ingress, полное YAML mapping, authenticated keyring/JWKS/certificate
+Deployment launcher, полный browser ingress, полное YAML mapping, authenticated keyring/JWKS/certificate
 reload sources, служебный health listener, aggregate process RAM/FD budgets,
-Admin mutation publication и discovery/revocation endpoints остаются отдельной
+Admin mutation publication и настройка revocation endpoints остаются отдельной
 работой. TCP/QUIC reservations не доказывают RSS bound.
 
 Lifecycle tests используют private fake owner для управляемых listener failures,
@@ -192,6 +192,10 @@ epoch в `config.NewOutgoingAuthority` шаблона.
 чтение и проход к своим файлам. Права записи в каталоги и контрольную запись
 принадлежат только gateway. Сохраняйте `.lock` рядом с контрольной записью.
 Для каждого развёртывания выделяйте собственный каталог снимков и checkpoint.
+Для разных публикаций, control SQLite и replay SQLite используйте разные epochs.
+Перед открытием SQLite runtime проверяет настройку каждой публикации, существующую
+контрольную запись и соответствующий ключ. На Linux каталоги снимков и checkpoint
+с правом записи для группы или остальных пользователей отклоняются.
 
 Runtime начинает выдачу после готовности обоих слушателей и завершения штатной
 выдержки replay. При отказе наблюдения контрольная запись не продвигается,
@@ -200,6 +204,7 @@ Runtime начинает выдачу после готовности обоих
 публикации и ждёт их завершения перед закрытием хранилищ.
 
 Правила `internal_only` экспортируются как запреты с приоритетом над разрешениями.
-Публикуются правила подписанных вызовов. HTTPS discovery на этом слушателе пока
-возвращает `404`, поэтому издатель не выдаёт для него разрешений. Локальные файлы
+Для каждой разрешённой пары caller → target издатель включает одно отдельное
+правило HTTPS discovery. Правила подписанных вызовов сохраняют ограничения по
+пути, методу и пользовательскому контексту. Локальные файлы
 допуска и права доступа задаются явно при развёртывании.

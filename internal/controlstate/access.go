@@ -93,6 +93,46 @@ func (s *Store) Access(ctx context.Context) (AccessSnapshot, uint64, error) {
 	return snapshot, revision, nil
 }
 
+// AuthorizeDiscovery reads the caller grant, revocations and caller-to-target
+// policy in one transaction. Discovery exposes mounts independently of any
+// particular business path, method or user context.
+func (s *Store) AuthorizeDiscovery(ctx context.Context, peer GrantPeer, grantID, target string) (time.Time, uint64, error) {
+	if !identifier(target, 64) {
+		return time.Time{}, 0, ErrDenied
+	}
+	conn, err := s.connection(ctx)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return time.Time{}, 0, ErrUnavailable
+	}
+	defer tx.Rollback()
+	revision, err := s.metadata(ctx, tx)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	grant, _, err := s.grantForPeer(ctx, tx, grantID, peer)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	snapshot, err := s.readAccess(ctx, tx)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	if err := s.checkFiles(); err != nil {
+		return time.Time{}, 0, err
+	}
+	for _, policy := range snapshot.Policies {
+		if policy.Caller == peer.ServiceID && policy.Target == target {
+			return grant.ExpiresAt, revision, nil
+		}
+	}
+	return time.Time{}, 0, ErrDenied
+}
+
 // AuthorizeAccess checks only the stored access rule on the original public URI.
 // It does not establish caller identity, JWT validity or route ownership.
 func (s *Store) AuthorizeAccess(ctx context.Context, caller, target, method, rawURI string, hasUser bool) (uint64, error) {
@@ -116,6 +156,27 @@ func (s *Store) AuthorizeAccess(ctx context.Context, caller, target, method, raw
 	}
 	return 0, ErrDenied
 }
+
+// AuthorizePublicAccess applies the stored internal-only fence to a selected
+// browser route. The application remains responsible for user authentication.
+func (s *Store) AuthorizePublicAccess(ctx context.Context, target, method, rawURI string) (uint64, error) {
+	path, err := v1.DecodeRoutePath(rawURI)
+	if err != nil || !identifier(target, 64) {
+		return 0, ErrDenied
+	}
+	snapshot, revision, err := s.Access(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, rule := range snapshot.InternalOnly {
+		// An HTTP application can handle HEAD through its GET route.
+		if rule.Target == target && (slices.Contains(rule.Methods, method) || method == "HEAD" && slices.Contains(rule.Methods, "GET")) && matchesAny(rule.Paths, path) {
+			return 0, ErrDenied
+		}
+	}
+	return revision, nil
+}
+
 func matchesAny(prefixes []string, path string) bool {
 	for _, prefix := range prefixes {
 		if v1.MatchesPrefix(prefix, path) {
