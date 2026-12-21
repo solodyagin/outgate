@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,29 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 3 && (os.Args[1] == "publish" || os.Args[1] == "revoked" || os.Args[1] == "rotate" || os.Args[1] == "jwks-keys") {
+		var err error
+		switch {
+		case os.Args[1] == "publish" && len(os.Args) == 3:
+			err = publishFixture(os.Args[2])
+		case os.Args[1] == "revoked" && len(os.Args) == 6:
+			err = exercise(os.Args[2], os.Args[3], os.Args[4], os.Args[5], "revoked")
+			if err == nil {
+				err = checkRevokedBrowser(os.Args[2], os.Args[4], os.Args[5])
+			}
+		case os.Args[1] == "rotate" && len(os.Args) == 6:
+			err = exercise(os.Args[2], os.Args[3], os.Args[4], os.Args[5], "rotate")
+		case os.Args[1] == "jwks-keys" && len(os.Args) == 3:
+			err = writeJWKSFixtures(os.Args[2])
+		default:
+			err = fmt.Errorf("invalid issuer fixture command")
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "keys" {
 		if err := writeTestKeys(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -25,7 +49,7 @@ func main() {
 		return
 	}
 	if len(os.Args) == 5 {
-		if err := exercise(os.Args[1], os.Args[2], os.Args[3], os.Args[4]); err != nil {
+		if err := exercise(os.Args[1], os.Args[2], os.Args[3], os.Args[4], ""); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -35,13 +59,17 @@ func main() {
 		fmt.Fprintln(os.Stderr, "expected installation and service HTTPS authority")
 		os.Exit(1)
 	}
-	if err := exercise(os.Args[1], os.Args[2], "", ""); err != nil {
+	if err := exercise(os.Args[1], os.Args[2], "", "", ""); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func exercise(root, authority, public, keys string) error {
+type fixtureStatusError struct{ got, want int }
+
+func (e fixtureStatusError) Error() string { return fmt.Sprintf("got HTTP %d, want %d", e.got, e.want) }
+
+func exercise(root, authority, public, keys, scenario string) error {
 	pair, err := tls.LoadX509KeyPair(filepath.Join(root, "caller.pem"), filepath.Join(root, "caller-key.pem"))
 	if err != nil {
 		return fmt.Errorf("load caller certificate")
@@ -98,10 +126,54 @@ func exercise(root, authority, public, keys string) error {
 		}
 		defer resp.Body.Close()
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if err != nil || resp.StatusCode != want || (want == http.StatusOK && string(body) != wantBody) {
+		if resp.StatusCode != want {
+			return fixtureStatusError{got: resp.StatusCode, want: want}
+		}
+		if err != nil || (want == http.StatusOK && string(body) != wantBody) {
 			return fmt.Errorf("%s %s returned %d, want %d with expected response", method, path, resp.StatusCode, want)
 		}
 		return nil
+	}
+	withAssertion := func(profile, aud, actor, role, headerRole string) ([]v1.Header, error) {
+		assertion, err := signedFixture(keys, profile, aud, actor, role)
+		if err != nil {
+			return nil, err
+		}
+		fields := append([]v1.Header(nil), headers...)
+		fields[2][1] = "[\"x-user-id\",\"x-user-roles\"]"
+		return append(fields, v1.Header{"x-user-id", "demo-user"}, v1.Header{"x-user-roles", fmt.Sprintf("[%q]", headerRole)}, v1.Header{"x-outgate-user-assertion", assertion}), nil
+	}
+	sendAssertion := func(profile string, status int) error {
+		fields, err := withAssertion(profile, "demo", "caller", "reader", "reader")
+		if err != nil {
+			return err
+		}
+		sig, err := sign(http.MethodGet, "/protected", fields)
+		if err != nil {
+			return err
+		}
+		return send(http.MethodGet, "/protected", fields, sig, status, "protected route\n")
+	}
+	if scenario == "revoked" {
+		return sendAssertion("delegation", http.StatusForbidden)
+	}
+	if scenario == "rotate" {
+		deadline := time.Now().Add(40 * time.Second)
+		for {
+			err := sendAssertion("delegation-next", http.StatusOK)
+			if err == nil {
+				break
+			}
+			var status fixtureStatusError
+			if !errors.As(err, &status) || status.got != http.StatusUnauthorized || time.Now().After(deadline) {
+				return fmt.Errorf("new delegation key did not become active: %w", err)
+			}
+			time.Sleep(time.Second)
+		}
+		if err := sendAssertion("delegation", http.StatusUnauthorized); err != nil {
+			return fmt.Errorf("previous delegation key still accepted: %w", err)
+		}
+		return checkBrowser(public, roots, keys)
 	}
 	get, err := sign(http.MethodGet, "/hello", headers)
 	if err != nil {
@@ -145,13 +217,10 @@ func exercise(root, authority, public, keys string) error {
 	} {
 		// Respect the profile's two signed requests per second.
 		time.Sleep(500 * time.Millisecond)
-		assertion, err := signedFixture(keys, "delegation", test.aud, test.actor, test.role)
+		fields, err := withAssertion("delegation", test.aud, test.actor, test.role, test.headerRole)
 		if err != nil {
 			return err
 		}
-		fields := append([]v1.Header(nil), headers...)
-		fields[2][1] = "[\"x-user-id\",\"x-user-roles\"]"
-		fields = append(fields, v1.Header{"x-user-id", "demo-user"}, v1.Header{"x-user-roles", fmt.Sprintf("[%q]", test.headerRole)}, v1.Header{"x-outgate-user-assertion", assertion})
 		sig, err := sign(http.MethodGet, "/protected", fields)
 		if err != nil {
 			return err

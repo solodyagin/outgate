@@ -5,7 +5,8 @@ Uses separate gateway and template checkouts and published pins, with GOWORK=off
 Binaries, credentials, databases and logs stay in a private temporary directory.
 """
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import signal
@@ -14,6 +15,7 @@ import ssl
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -25,12 +27,19 @@ def main():
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--mixed", action="store_true")
     profiles.add_argument("--protected", action="store_true")
+    lifecycle = parser.add_mutually_exclusive_group()
+    lifecycle.add_argument("--revocations", action="store_true", help="publish a session revoke and restart the protected profile")
+    lifecycle.add_argument("--managed-jwks", action="store_true", help="rotate the HTTPS delegation JWKS")
     args = parser.parse_args()
+    if args.revocations or args.managed_jwks:
+        if args.mixed:
+            parser.error("issuer lifecycle checks require the protected profile")
+        args.protected = True
     gateway = Path(__file__).resolve().parents[1]
     template = (args.template or gateway.parent / "outgate-service-template").resolve()
     env = dict(os.environ, GOWORK="off")
     processes = []
-    with tempfile.TemporaryDirectory(prefix="outgate-milestone-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="outgate-milestone-") as temporary, ExitStack() as cleanup:
         work = Path(temporary)
         suffix = ".exe" if os.name == "nt" else ""
         gateway_bin, service_bin = work / ("outgate"+suffix), work / ("service"+suffix)
@@ -52,9 +61,46 @@ def main():
         if args.protected:
             keys = work / "issuer"
             keys.mkdir(mode=0o700)
-            subprocess.run([str(caller_bin), "keys", str(keys)], check=True)
-            provision += ["-jwt-issuer", "https://issuer.outgate.test", "-jwt-access-key", str(keys / "access.pem"),
-                          "-jwt-delegation-key", str(keys / "delegation.pem")]
+            subprocess.run([str(caller_bin), "jwks-keys" if args.managed_jwks else "keys", str(keys)], check=True)
+            provision += ["-jwt-issuer", "https://issuer.outgate.test", "-jwt-access-key", str(keys / "access.pem")]
+            if args.managed_jwks:
+                jwks_document = (keys / "jwks-initial.json").read_bytes()
+
+                class JwksHandler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        if self.path != "/jwks":
+                            self.send_error(404)
+                            return
+                        body = jwks_document
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def log_message(self, *_):
+                        pass
+
+                issuer = ThreadingHTTPServer(("127.0.0.1", 0), JwksHandler)
+                cleanup.callback(issuer.server_close)
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.minimum_version = ssl.TLSVersion.TLSv1_3
+                tls.load_cert_chain(keys / "jwks-server.pem", keys / "jwks-server.key")
+                issuer.socket = tls.wrap_socket(issuer.socket, server_side=True)
+                worker = threading.Thread(target=issuer.serve_forever)
+                worker.start()
+
+                def stop_issuer():
+                    issuer.shutdown()
+                    worker.join()
+
+                cleanup.callback(stop_issuer)
+                provision += ["-jwt-delegation-jwks", f"https://127.0.0.1:{issuer.server_port}/jwks",
+                              "-jwt-jwks-ca", str(keys / "jwks-ca.pem")]
+            else:
+                provision += ["-jwt-delegation-key", str(keys / "delegation.pem")]
+        if args.revocations:
+            provision += ["-issuer-publisher-binary", str(caller_bin)]
         subprocess.run(provision, check=True, capture_output=True)
         assert subprocess.run(provision, capture_output=True).returncode != 0, "provision overwrote installation"
         for binary in (gateway_bin, service_bin):
@@ -86,9 +132,11 @@ def main():
                 return error.code, error.read(4096)
 
         with (work / "gateway.log").open("w+") as gateway_log, (work / "service.log").open("w+") as service_log:
-            try:
+            def start_pair():
+                services = []
                 start = time.monotonic()
-                processes.append(subprocess.Popen([str(gateway_bin), "serve-milestone", "-config", str(installation / "gateway.json")], stdout=gateway_log, stderr=gateway_log, env=env))
+                services.append(subprocess.Popen([str(gateway_bin), "serve-milestone", "-config", str(installation / "gateway.json")], stdout=gateway_log, stderr=gateway_log, env=env))
+                processes.append(services[0])
                 deadline = start+10
                 while True:
                     try:
@@ -96,7 +144,7 @@ def main():
                         assert status == 503, "startup bypassed replay barrier"
                         break
                     except urllib.error.URLError:
-                        assert processes[0].poll() is None, "gateway startup failed"
+                        assert services[0].poll() is None, "gateway startup failed"
                         if time.monotonic()>deadline:
                             raise AssertionError("gateway listener did not start")
                         time.sleep(.1)
@@ -106,10 +154,11 @@ def main():
                     pass
                 else:
                     raise AssertionError("untrusted CA accepted")
-                processes.append(subprocess.Popen([str(service_bin), "serve-milestone", "-config", str(installation / "service.json")], stdout=service_log, stderr=service_log, env=env))
+                services.append(subprocess.Popen([str(service_bin), "serve-milestone", "-config", str(installation / "service.json")], stdout=service_log, stderr=service_log, env=env))
+                processes.append(services[1])
                 deadline = start+180
                 while True:
-                    assert all(p.poll() is None for p in processes), "a process exited before handler readiness"
+                    assert all(p.poll() is None for p in services), "a process exited before handler readiness"
                     status, body = request()
                     if status == 200:
                         assert b"Hello from Outgate service!" in body, "unexpected application response"
@@ -119,6 +168,17 @@ def main():
                     if time.monotonic()>deadline:
                         raise AssertionError("handler never became ready")
                     time.sleep(.5)
+                return services
+
+            def stop_pair(services):
+                services[1].send_signal(signal.SIGTERM)
+                assert services[1].wait(timeout=35) == 0, "service shutdown failed"
+                assert request()[0] == 503, "disconnected route used fallback"
+                services[0].send_signal(signal.SIGTERM)
+                assert services[0].wait(timeout=35) == 0, "gateway shutdown failed"
+
+            try:
+                running = start_pair()
                 assert request("/unknown")[0] == 404
                 print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
                 if args.mixed or args.protected:
@@ -133,11 +193,20 @@ def main():
                     expected = 3 if args.protected else 1
                     assert rows == [("outgategateway", "caller", "recipient-1")] * expected, "unexpected recipient nonce commits"
                     print("PASS mTLS caller -> signed QUIC/HTTP3 -> same handler; durable recipient nonce and refusals", flush=True)
-                processes[1].send_signal(signal.SIGTERM)
-                assert processes[1].wait(timeout=35) == 0, "service shutdown failed"
-                assert request()[0] == 503, "disconnected route used fallback"
-                processes[0].send_signal(signal.SIGTERM)
-                assert processes[0].wait(timeout=35) == 0, "gateway shutdown failed"
+                if args.revocations:
+                    check = [str(caller_bin), "revoked", str(installation), service, public, str(keys)]
+                    subprocess.run([str(caller_bin), "publish", str(installation)], env=env, check=True, timeout=15)
+                    subprocess.run(check, env=env, check=True, timeout=15)
+                    stop_pair(running)
+                    running = start_pair()
+                    subprocess.run(check, env=env, check=True, timeout=15)
+                    print("PASS issuer mTLS publication, browser and delegation revocation, restart", flush=True)
+                if args.managed_jwks:
+                    jwks_document = (keys / "jwks-next.json").read_bytes()
+                    rotate = [str(caller_bin), "rotate", str(installation), service, public, str(keys)]
+                    subprocess.run(rotate, env=env, check=True, timeout=50)
+                    print("PASS managed HTTPS JWKS rotation at gateway and recipient", flush=True)
+                stop_pair(running)
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:
                 for label, log in [("gateway", gateway_log), ("service", service_log)]:

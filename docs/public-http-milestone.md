@@ -186,9 +186,49 @@ python3 -B tests/milestone_e2e.py --protected --template ../outgate-service-temp
 ```
 
 Скрипт создаёт ключи внешнего тестового issuer в отдельном временном каталоге.
-Профиль ограничен loopback и короткими HTTP-обменами. Приём событий от
-внешнего issuer, обновление JWKS, ротация и восстановление после перезапуска
-проверяются отдельными сценариями.
+Профиль ограничен loopback и короткими HTTP-обменами.
+
+### Обновление ключей делегирования
+
+При provisioning вместо `-jwt-delegation-key` передайте
+`-jwt-delegation-jwks https://issuer.example/jwks -jwt-jwks-ca ./issuer-ca.pem`.
+Gateway сохраняет снимок отдельного CA для исходящего HTTPS в каталоге установки.
+Оба процесса загружают ключи при запуске и обновляют их через SDK раз в 30 секунд.
+Снимок пригоден до 90 секунд с учётом срока доверия TLS. URL и CA заданы
+оператором, единственный источник ключей делегирования для этой установки —
+настроенный JWKS. Открытый ключ браузерных access JWT по-прежнему закреплён
+отдельно. JWKS должен содержать только ключи делегирования.
+
+```bash
+python3 -B tests/milestone_e2e.py --managed-jwks --template ../outgate-service-template
+```
+
+Скрипт запускает HTTPS JWKS с отдельным тестовым CA, меняет ключ делегирования
+и проверяет успешный подписанный вызов с новым ключом через оба процесса,
+отказ для старого ключа и доступность браузерной ветки.
+
+### Публикация отзывов
+
+Передайте `-issuer-publisher-binary <publisher-executable>` при provisioning
+защищённого профиля. Установка выдаёт отдельному principal `issuer/issuer-1`
+mTLS certificate/key и grant ID. Файл `issuer-publisher.json` содержит authority,
+grant ID, issuer, epoch и срок установки для SDK Publisher. Его собственный
+фильтрованный `GET /outgate/revocations?scope=user` даёт текущий cursor для CAS.
+`POST /outgate/session-revocations` принимает `sid` для заданного issuer и
+`jti` для audience `demo`. Минимальный retention — срок установки плюс 30 секунд.
+Отзыв signing key требует внешнего доказательства постоянного вывода ключа,
+которое этот профиль не предоставляет. Production-публикация требует
+отдельного доверенного источника durable issuer metadata и его актуальности.
+
+```bash
+python3 -B tests/milestone_e2e.py --revocations --template ../outgate-service-template
+```
+
+Проверка читает cursor с mTLS credentials publisher, публикует отзыв через SDK,
+повторяет тот же UUID и получает исходный receipt. Gateway отклоняет подписанный вызов
+отозванной сессии, а получатель закрывает её браузерный доступ после синхронизации.
+Тот же отзыв действует после перезапуска обоих процессов и двух штатных окон
+восстановления. Другая сессия сохраняет доступ.
 
 Gateway использует SDK pin из своего go.mod; template — pin из своего go.mod.
 Они проверяются совместно как опубликованные зависимости, без подмены соседним

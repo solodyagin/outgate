@@ -43,7 +43,9 @@ func ProvisionMixedMilestone(ctx context.Context, directory, https, quic, servic
 }
 
 func ProvisionProtectedMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string, jwt MilestoneJWTFiles) error {
-	if callerArtifact == "" || jwt.Issuer == "" || jwt.AccessKey == "" || jwt.DelegationKey == "" {
+	managed := jwt.JWKSURL != "" && jwt.JWKSCA != ""
+	if callerArtifact == "" || jwt.Issuer == "" || jwt.AccessKey == "" ||
+		(jwt.JWKSURL == "") != (jwt.JWKSCA == "") || (jwt.DelegationKey == "") != managed {
 		return ErrMilestone
 	}
 	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact, &jwt)
@@ -88,6 +90,8 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		}
 	}
 	var accessKey []byte
+	var issuerRoots []byte
+	var publisherDigest string
 	if jwt != nil {
 		c.Profile = protectedMilestoneProfile
 		until = time.Now().UTC().Truncate(time.Second).Add(5 * time.Minute)
@@ -96,11 +100,25 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		if err != nil {
 			return err
 		}
-		delegationKey, err := readMilestoneJWTKey(jwt.DelegationKey)
-		if err != nil || bytes.Equal(accessKey, delegationKey) {
-			return ErrMilestone
+		c.JWT = &milestoneJWT{Issuer: jwt.Issuer, JWKSURL: jwt.JWKSURL}
+		if jwt.JWKSURL != "" {
+			issuerRoots, err = milestoneIssuerRoots(ctx, *c.JWT, jwt.JWKSCA)
+			if err != nil {
+				return ErrMilestone
+			}
+		} else {
+			c.JWT.DelegationKey, err = readMilestoneJWTKey(jwt.DelegationKey)
+			if err != nil || bytes.Equal(accessKey, c.JWT.DelegationKey) {
+				return ErrMilestone
+			}
 		}
-		c.JWT = &milestoneJWT{Issuer: jwt.Issuer, DelegationKey: delegationKey}
+		if jwt.PublisherArtifact != "" {
+			publisherDigest, err = milestoneArtifact(jwt.PublisherArtifact)
+			if err != nil {
+				return err
+			}
+			c.MinimumRevision++
+		}
 	}
 	if _, err = rand.Read(c.ControlEpoch[:]); err != nil {
 		return ErrMilestone
@@ -179,8 +197,9 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 			}
 		} else {
 			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-			if service == "caller" {
-				prefix = "caller"
+			switch service {
+			case "caller", milestonePublisher:
+				prefix = service
 			}
 		}
 		leaf.URIs = []*url.URL{{Scheme: "spiffe", Host: "outgate.test", Path: "/service/" + service + "/instance/" + instance}}
@@ -228,6 +247,9 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		clear(secret[:])
 	}
 	control, routes, replayConfig := milestoneState(root, c)
+	if publisherDigest != "" {
+		addMilestonePublisherScopes(c.JWT.Issuer, control, routes)
+	}
 	if err = controlstate.Initialize(ctx, control); err != nil {
 		return err
 	}
@@ -274,6 +296,32 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	}
 	if c.JWT != nil {
 		access.Policies = append(access.Policies, controlstate.AccessPolicy{Caller: "caller", Target: "demo", Paths: []string{"/protected"}, Methods: []string{"GET"}, AllowUserContext: true})
+	}
+	if publisherDigest != "" {
+		publisherLeaf, err := issue(5, milestonePublisher, milestonePublisherInstance, false)
+		if err != nil {
+			return err
+		}
+		ch, err = change()
+		if err != nil {
+			return err
+		}
+		spki := sha256.Sum256(publisherLeaf.RawSubjectPublicKeyInfo)
+		published, err := store.IssueGrant(ctx, ch, controlstate.GrantBinding{
+			ServiceID: milestonePublisher, InstanceID: milestonePublisherInstance, Version: "1.0.0",
+			Paths: []string{milestonePublisherPath}, PathMode: "preserve", SPKI: hex.EncodeToString(spki[:]),
+			ArtifactDigest: publisherDigest, ExpiresAt: until, CredentialGeneration: 1,
+		})
+		if err != nil {
+			return err
+		}
+		c.JWT.PublisherGrantID = published.Record.GrantID
+		if err = document("issuer-publisher.json", milestonePublisherInstallation{
+			Authority: serviceHTTPS, GrantID: c.JWT.PublisherGrantID, Issuer: c.JWT.Issuer,
+			Epoch: c.ControlEpoch, ValidUntil: until,
+		}); err != nil {
+			return err
+		}
 	}
 	ch, err = change()
 	if err != nil {
@@ -339,7 +387,16 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		}); err != nil {
 			return err
 		}
-		serviceConfig["jwt"] = map[string]any{"issuer": c.JWT.Issuer, "access_key": accessKey, "delegation_key": c.JWT.DelegationKey}
+		jwtConfig := map[string]any{"issuer": c.JWT.Issuer, "access_key": accessKey}
+		if c.JWT.JWKSURL == "" {
+			jwtConfig["delegation_key"] = c.JWT.DelegationKey
+		} else {
+			if err = write("issuer-jwks-ca.pem", issuerRoots); err != nil {
+				return err
+			}
+			jwtConfig["jwks_url"] = c.JWT.JWKSURL
+		}
+		serviceConfig["jwt"] = jwtConfig
 	}
 	if err = document("service.json", serviceConfig); err != nil {
 		return err

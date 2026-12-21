@@ -32,6 +32,9 @@ func run(args []string) error {
 		issuer := flags.String("jwt-issuer", "", "exact issuer for the protected loopback profile")
 		accessKey := flags.String("jwt-access-key", "", "PEM access-token public key")
 		delegationKey := flags.String("jwt-delegation-key", "", "PEM delegation public key")
+		jwksURL := flags.String("jwt-delegation-jwks", "", "fixed HTTPS delegation JWKS URL")
+		jwksCA := flags.String("jwt-jwks-ca", "", "PEM CA bundle for the delegation JWKS server")
+		publisher := flags.String("issuer-publisher-binary", "", "built issuer publisher, enables session revocation in the protected profile")
 		directory := flags.String("dir", "", "new private installation directory")
 		https := flags.String("https", "127.0.0.1:18443", "loopback public HTTPS")
 		quic := flags.String("quic", "127.0.0.1:17171", "loopback QUIC")
@@ -40,10 +43,11 @@ func run(args []string) error {
 			return deployment.ErrMilestone
 		}
 		provision := deployment.ProvisionMilestone
-		if *issuer != "" || *accessKey != "" || *delegationKey != "" {
+		if *issuer != "" || *accessKey != "" || *delegationKey != "" || *publisher != "" || *jwksURL != "" || *jwksCA != "" {
 			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {
 				return deployment.ProvisionProtectedMilestone(ctx, dir, public, quic, signed, service, *caller,
-					deployment.MilestoneJWTFiles{Issuer: *issuer, AccessKey: *accessKey, DelegationKey: *delegationKey})
+					deployment.MilestoneJWTFiles{Issuer: *issuer, AccessKey: *accessKey, DelegationKey: *delegationKey,
+						PublisherArtifact: *publisher, JWKSURL: *jwksURL, JWKSCA: *jwksCA})
 			}
 		} else if *caller != "" {
 			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {

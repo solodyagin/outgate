@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"bytes"
+	"context"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/solodyagin/outgate-sdk/delegation"
+	"github.com/solodyagin/outgate/internal/tlsfiles"
 )
 
 const protectedMilestoneProfile = "protected-http-milestone-v1"
@@ -18,11 +20,41 @@ const protectedMilestoneProfile = "protected-http-milestone-v1"
 // The bounded profile owns no signing credentials or token issuance.
 type MilestoneJWTFiles struct {
 	Issuer, AccessKey, DelegationKey string
+	PublisherArtifact                string
+	JWKSURL, JWKSCA                  string
 }
 
 type milestoneJWT struct {
-	Issuer        string `json:"issuer"`
-	DelegationKey []byte `json:"delegation_key"`
+	Issuer           string `json:"issuer"`
+	DelegationKey    []byte `json:"delegation_key,omitempty"`
+	JWKSURL          string `json:"jwks_url,omitempty"`
+	PublisherGrantID string `json:"publisher_grant_id,omitempty"`
+}
+
+func (c milestoneJWT) issuerPlan(caFile string) IssuerPlan {
+	return IssuerPlan{caFile: caFile, profile: delegation.IssuerConfig{
+		Issuer: c.Issuer, Claims: delegation.ClaimMap{UserID: "sub", Roles: "roles", SessionID: "sid"},
+		Interval: 30 * time.Second, JWKS: delegation.JWKSConfig{URL: c.JWKSURL, TTL: 90 * time.Second},
+	}}
+}
+
+func milestoneIssuerRoots(ctx context.Context, c milestoneJWT, path string) ([]byte, error) {
+	set, err := tlsfiles.LoadRootSet(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	profile := c.issuerPlan(path).profile
+	profile.JWKS.Roots = set.Pool
+	issuer, err := delegation.NewIssuer(profile)
+	if err != nil {
+		return nil, ErrMilestone
+	}
+	defer issuer.Shutdown(context.Background())
+	var roots []byte
+	for _, cert := range set.Certificates {
+		roots = append(roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+	}
+	return roots, nil
 }
 
 func (c milestoneJWT) verifier(until time.Time) (*delegation.Verifier, error) {

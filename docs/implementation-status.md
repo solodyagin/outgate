@@ -4,20 +4,20 @@
 
 ## Точка продолжения
 
-- **Задача:** зафиксировать защищённый CLI-профиль с JWT и пользовательским контекстом.
-- **Результат:** смешанный стенд зафиксирован в gateway `25a0cea` и service-template `c3ca2a3`. Отдельный `protected-http-milestone-v1` публикует `GET /protected`. Внешний access JWT проверяется сервисом с отдельным RSA ключом, delegation JWT независимо проверяют gateway и получатель. Приложение использует проверенный SDK user context и требует роль `reader`. Gateway проверяет SQLite user revocations при signed admission. Template проверяет отфильтрованный mTLS snapshot в собственной SQLite. См. [стенд](public-http-milestone.md).
-- **Незавершённое:** профиль использует два public keys оператора на срок установки до 5 минут. Публикация отзывов от внешнего issuer, динамические JWKS и policy, проверка rotation/restart, long-lived user sessions и общий production launcher остаются.
-- **Проверки:** Linux CLI E2E прошли для protected, mixed и public-only со штатными 120s recovery barriers и штатной остановкой обоих процессов. Protected E2E проверил два пути JWT, отказ без токена и роли, неверные audience/actor и расхождение claims/headers. Gateway full runner прошёл 18 проверок. Template race/vet, module verify, Linux/Windows SBOM и govulncheck прошли. Windows build и test compile затронутых пакетов прошли. Перед итоговым E2E скорректированы общий лимит listener с учётом двух revocation pollers и порядок остановки источников после QUIC drain.
-- **Блокеры:** loopback и фиксированный trust snapshot ограничивают область приёмки. Wire и SDK pins сохранены. Native Windows runtime не проверялся.
-- **Следующий шаг:** подключить управляемый issuer lifecycle и публикацию отзывов для сквозной проверки отзыва, ротации и перезапуска.
+- **Задача:** подключить управляемые ключи делегирования и mTLS публикацию пользовательских отзывов в защищённом CLI-профиле.
+- **Результат:** защищённый профиль может загружать delegation keys из явно заданного HTTPS JWKS с отдельным CA. Gateway и получатель используют независимые SDK issuer sources. Опциональный отдельный mTLS principal issuer получает собственный filtered GET для CAS и право публикации `sid` и `jti` для заданного issuer. SQLite обеспечивает commit, идемпотентный receipt и доставку отзыва в recipient snapshot. См. [стенд](public-http-milestone.md).
+- **Незавершённое:** браузерный access key закреплён на установку. Для общего production launcher остаются внешняя durable метаинформация issuer, доказательство постоянного retirement signing key, обновление прикладной политики и long-lived user sessions.
+- **Проверки:** gateway full runner прошёл 18 проверок. Template race/vet и Windows cross-compile обоих модулей прошли. Linux E2E с HTTPS JWKS подтвердил приём нового delegation key обоими процессами, отказ старому ключу и доступность браузерной ветки. Linux E2E публикации отзыва и перезапуска прошёл на итоговом профиле. Повтор команды вернул исходный receipt, после штатного восстановления отозванная сессия осталась закрыта в обеих ветках, независимая браузерная сессия сохранила доступ.
+- **Блокеры:** приёмка ограничена loopback-профилем. Wire, зависимости и SDK pins сохранены. Native Windows runtime не проверялся.
+- **Следующий шаг:** связать production issuer publication authority с доверенным durable metadata provider и проверить long-lived session termination.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса, поверх `25a0cea` | Protected profile и durable user admission | `v0.0.0-20261213094659-06f7c54fa6c6` |
+| Gateway | Коммит с этой редакцией статуса, поверх `97205fe` | Managed delegation JWKS и mTLS issuer publication | `v0.0.0-20261213094659-06f7c54fa6c6` |
 | SDK | `be805e1` | Ревизия SDK в checkout, исходники без изменений в текущей задаче | — |
-| Service template | `c246b16` | Access JWT, SDK user context и role check для `/protected` | `v0.0.0-20261221104404-be805e170f9e` |
+| Service template | `23e0429` | Lifecycle managed issuer для `/protected` | `v0.0.0-20261221104404-be805e170f9e` |
 
 SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
@@ -88,13 +88,14 @@ SDK и template хранятся в отдельных репозиториях.
 | CLI mixed delivery и public-only regression | PASS: Linux E2E со штатными 120s recovery barriers | Рабочие деревья gateway поверх `42d8a4f` и template поверх `6165696`. Пины SDK соответственно `v0.0.0-20261213094659-06f7c54fa6c6` и `v0.0.0-20261221104404-be805e170f9e`. Отдельный mTLS caller через gateway и reverse HTTP/3 получает ответ общего handler, тест подтверждает commit nonce в recipient DB. |
 | CLI mixed delivery: gateway full runner | PASS: 18 проверок в повторном прогоне | Первый прогон остановился на `unexpected EOF` в HTTP/1 SSE race test. Три целевых race-повтора прошли. |
 | CLI protected route и обе регрессии | PASS: три Linux CLI E2E, 18 проверок gateway, template race/vet, Windows cross-compile | Отдельные access и delegation JWT keys. Штатные 120s recovery barriers, SQLite user snapshots и recipient replay commits. Отказ по audience/actor/roles, несовпадению claims/headers и при отсутствии credentials. Сквозная публикация отзыва и ротация не выполнялись. |
+| CLI issuer lifecycle | PASS: Linux E2E `--managed-jwks` и `--revocations`, gateway full, template race/vet, Windows cross-compile | Gateway в коммите с этой редакцией статуса и template `23e0429`. Реальная HTTPS-ротация delegation keys и mTLS публикация с durable receipt. Отзыв сохраняется после перезапуска обоих процессов со штатным recovery. Проверка ограничена loopback и короткими HTTP-обменами. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.
 
 ## Критический путь и критерии следующего milestone
 
-1. **Воспроизводимый запуск QUIC + SQLite + обычный HTTP.** Loopback-профили связывают public HTTPS и signed delivery с одним SDK handler и включают JWT для `/protected`. Следующий объём включает актуализацию issuer keys и policy, публикацию отзывов и полный launcher. Воспроизвести отзыв, ротацию и перезапуск с durable state.
+1. **Воспроизводимый запуск QUIC + SQLite + обычный HTTP.** Loopback-профиль связывает public HTTPS и signed delivery с одним SDK handler, включает JWT для `/protected`, управляемый delegation JWKS и durable публикацию пользовательских отзывов. Следующий объём включает production issuer metadata, актуализацию прикладной политики и общий launcher.
 2. **Завершить QUIC-функциональность и WSS.** Доказать WebSocket совместимость обычных handlers, bounded streaming/cancel/flow control и изоляцию каналов. Пройти одинаковые сценарии QUIC-only, WSS-only и mixed, где это требуется.
 3. **Собрать control plane.** Runtime Admin API с RBAC/revision/idempotency/publication/audit, затем BFF/Web с редактором прав. Проверить реальные endpoints против OpenAPI, включая отказ и сбои транзакций.
 4. **Закрыть второй backend и эксплуатацию.** PostgreSQL, migration/backup/restore, наблюдаемость, resource limits и общий стенд. Выполнить native Linux/Windows suites и нагрузочные цели.

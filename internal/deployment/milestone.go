@@ -68,8 +68,13 @@ func (c MilestoneInstallation) validate() error {
 		return ErrMilestone
 	}
 	if c.JWT != nil {
-		if _, err := c.JWT.verifier(c.ValidUntil); err != nil {
+		if (c.JWT.JWKSURL == "") == (len(c.JWT.DelegationKey) == 0) || c.ValidUntil.After(time.Now().Add(5*time.Minute)) {
 			return ErrMilestone
+		}
+		if c.JWT.JWKSURL == "" {
+			if _, err := c.JWT.verifier(c.ValidUntil); err != nil {
+				return ErrMilestone
+			}
 		}
 	}
 	return nil
@@ -111,7 +116,18 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 	}
 	if c.JWT != nil {
 		var jwtFields map[string]json.RawMessage
-		if len(fields) != 9 || json.Unmarshal(fields["jwt"], &jwtFields) != nil || len(jwtFields) != 2 || jwtFields["issuer"] == nil || jwtFields["delegation_key"] == nil {
+		if len(fields) != 9 || json.Unmarshal(fields["jwt"], &jwtFields) != nil || jwtFields["issuer"] == nil ||
+			(c.JWT.JWKSURL == "" && jwtFields["delegation_key"] == nil) || (c.JWT.JWKSURL != "" && jwtFields["jwks_url"] == nil) {
+			return c, "", ErrMilestone
+		}
+		expected := 2
+		if c.JWT.PublisherGrantID != "" {
+			expected++
+			if jwtFields["publisher_grant_id"] == nil || !validMilestonePublisherGrant(c.JWT.PublisherGrantID) {
+				return c, "", ErrMilestone
+			}
+		}
+		if len(jwtFields) != expected {
 			return c, "", ErrMilestone
 		}
 	} else if len(fields) != 8 {
@@ -135,6 +151,9 @@ func milestoneState(root string, c MilestoneInstallation) (controlstate.Config, 
 		control.UserRevocations = &controlstate.UserRevocationConfig{
 			Principals: map[string][]string{"operator:milestone-issuer": {c.JWT.Issuer}},
 			Recipients: map[string][]string{"demo": {c.JWT.Issuer}}, Capacity: 128, MaxBatch: 128,
+		}
+		if c.JWT.PublisherGrantID != "" {
+			addMilestonePublisherScopes(c.JWT.Issuer, control, routes)
 		}
 	}
 	return control, routes, replayConfig
@@ -216,14 +235,42 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 				return ring.Health(ctx)
 			}}}}
 	if c.JWT != nil {
-		config.Service.Issuer, err = c.JWT.verifier(until)
-		if err != nil {
-			return err
+		stage = "issuer"
+		if c.JWT.JWKSURL == "" {
+			config.Service.Issuer, err = c.JWT.verifier(until)
+			if err != nil {
+				return err
+			}
+		} else {
+			plan := c.JWT.issuerPlan(filepath.Join(root, "issuer-jwks-ca.pem"))
+			source, err := plan.Load(ctx)
+			if err != nil {
+				return err
+			}
+			if err = source.Refresh(ctx); err != nil {
+				_ = source.Shutdown(context.Background())
+				return err
+			}
+			sourceCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+			done := make(chan error, 1)
+			go func() { done <- source.Run(sourceCtx) }()
+			defer func() {
+				cancel()
+				_ = source.Shutdown(context.Background())
+				<-done
+			}()
+			config, err = source.Bind(config)
+			if err != nil {
+				return err
+			}
 		}
 		config.State.CheckStoredUser = true
 		credentials := config.Service.CredentialRevocations
 		config.Service.Revocations = &servicecall.RevocationConfig{
 			Authorize: credentials.Authorize, GlobalRate: credentials.GlobalRate, Callers: credentials.Callers, MaxActive: credentials.MaxActive,
+		}
+		if c.JWT.PublisherGrantID != "" {
+			bindMilestonePublisher(&config.Service, *c.JWT, c.ValidUntil, ring.Health)
 		}
 	}
 	stage = "runtime"

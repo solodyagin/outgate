@@ -41,28 +41,31 @@ func writeTestKeys(dir string) error {
 }
 
 func signedFixture(dir, profile, aud, client, role string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(dir, profile+".test-key"))
-	if err != nil {
-		return "", err
-	}
-	defer clear(data)
-	key, err := x509.ParsePKCS1PrivateKey(data)
+	return fixtureToken(dir, profile, aud, client, role, "demo-session")
+}
+
+func fixtureToken(dir, profile, aud, client, role, sid string) (string, error) {
+	key, err := loadFixtureKey(dir, profile)
 	if err != nil {
 		return "", err
 	}
 	now := time.Now().Unix()
 	claims := map[string]any{
-		"iss": fixtureIssuer, "aud": aud, "sub": "demo-user", "sid": "demo-session",
+		"iss": fixtureIssuer, "aud": aud, "sub": "demo-user", "sid": sid,
 		"jti": profile + "-token", "iat": now, "exp": now + 60, "roles": []string{role},
 	}
 	typ := "at+jwt"
-	if profile == "delegation" {
+	kid := profile + "-1"
+	if profile != "access" {
 		typ = "outgate-delegation+jwt"
 		claims["act"] = map[string]string{"sub": client}
+		if profile == "delegation-next" {
+			kid = "delegation-2"
+		}
 	} else {
 		claims["client_id"] = client
 	}
-	h, err := json.Marshal(map[string]string{"alg": "RS256", "typ": typ, "kid": profile + "-1"})
+	h, err := json.Marshal(map[string]string{"alg": "RS256", "typ": typ, "kid": kid})
 	if err != nil {
 		return "", err
 	}
@@ -77,6 +80,15 @@ func signedFixture(dir, profile, aud, client, role string) (string, error) {
 		return "", err
 	}
 	return input + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func loadFixtureKey(dir, profile string) (*rsa.PrivateKey, error) {
+	data, err := os.ReadFile(filepath.Join(dir, profile+".test-key"))
+	if err != nil {
+		return nil, err
+	}
+	defer clear(data)
+	return x509.ParsePKCS1PrivateKey(data)
 }
 
 func checkBrowser(authority string, roots *x509.CertPool, keys string) error {
