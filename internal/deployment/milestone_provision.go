@@ -100,7 +100,7 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		if err != nil {
 			return err
 		}
-		c.JWT = &milestoneJWT{Issuer: jwt.Issuer, JWKSURL: jwt.JWKSURL}
+		c.JWT = &milestoneJWT{Issuer: jwt.Issuer, JWKSURL: jwt.JWKSURL, BrowserSSE: jwt.BrowserSSE}
 		if jwt.JWKSURL != "" {
 			issuerRoots, err = milestoneIssuerRoots(ctx, *c.JWT, jwt.JWKSCA)
 			if err != nil {
@@ -388,6 +388,9 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 			return err
 		}
 		jwtConfig := map[string]any{"issuer": c.JWT.Issuer, "access_key": accessKey}
+		if c.JWT.BrowserSSE {
+			jwtConfig["browser_sse"] = true
+		}
 		if c.JWT.JWKSURL == "" {
 			jwtConfig["delegation_key"] = c.JWT.DelegationKey
 		} else {

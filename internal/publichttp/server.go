@@ -221,6 +221,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Header.Set("X-Request-ID", id)
 	if decision.Upstream {
+		if h.browser != nil && h.browser.sse[path] != "" {
+			deny(w, r, http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Security-Policy", h.config.FrontendCSP)
 		h.frontend.ServeHTTP(w, r)
 		return
@@ -233,11 +237,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny(w, r, status)
 		return
 	}
-	h.serveTunnel(w, r, decision)
+	h.serveTunnel(w, r, decision, path)
 }
 
-func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route registry.Decision) {
+func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route registry.Decision, path string) {
 	rawURI := r.RequestURI
+	service, isSSE := h.browser.sse[path]
+	allowSSE := isSSE && service == route.ServiceID && path == route.Prefix && r.Method == http.MethodGet
+	if isSSE {
+		origins := r.Header.Values("Origin")
+		if !allowSSE || len(origins) > 1 || (len(origins) == 1 && !h.browser.origins[origins[0]]) {
+			deny(w, r, http.StatusForbidden)
+			return
+		}
+	}
 	instance := route.Session.Instance()
 	// The pinned SDK's ordinary handler only consumes the public URI.
 	if instance.PathMode == "strip" && route.Prefix != "/" {
@@ -274,7 +287,7 @@ func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route regi
 				return err
 			}
 		}
-		return h.browser.response(response, route, r.Host, rawURI)
+		return h.browser.response(response, route, r.Host, rawURI, allowSSE)
 	})
 	if err != nil {
 		deny(w, r, http.StatusServiceUnavailable)

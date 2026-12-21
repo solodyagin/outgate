@@ -49,6 +49,9 @@ type MilestoneInstallation struct {
 }
 
 func (c MilestoneInstallation) paths() []string {
+	if c.JWT != nil && c.JWT.BrowserSSE {
+		return []string{"/hello", "/protected", milestoneBrowserEvents}
+	}
 	if c.Profile == protectedMilestoneProfile {
 		return []string{"/hello", "/protected"}
 	}
@@ -124,6 +127,12 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 		if c.JWT.PublisherGrantID != "" {
 			expected++
 			if jwtFields["publisher_grant_id"] == nil || !validMilestonePublisherGrant(c.JWT.PublisherGrantID) {
+				return c, "", ErrMilestone
+			}
+		}
+		if c.JWT.BrowserSSE {
+			expected++
+			if jwtFields["browser_sse"] == nil {
 				return c, "", ErrMilestone
 			}
 		}
@@ -280,7 +289,11 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 	}
 	defer runtime.Shutdown(context.Background())
 	stage = "public"
-	public, err := runtime.NewPublicFrontend(publichttp.Config{Addr: c.HTTPS, Certificate: pair.Certificate, CertificateUntil: until, Authorities: []string{c.HTTPS}, Upstream: "https://127.0.0.1:1", UpstreamRoots: roots, UpstreamRootsUntil: until, FrontendCSP: "script-src 'self'; connect-src 'self'; frame-ancestors 'none'", ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32768, MaxHeaderFields: 100, MaxRequestLineBytes: 8192, Browser: &publichttp.BrowserConfig{AllowedOrigins: []string{"https://" + c.HTTPS}, APIInlineTypes: []string{"text/plain"}}})
+	browser := &publichttp.BrowserConfig{AllowedOrigins: []string{"https://" + c.HTTPS}, APIInlineTypes: []string{"text/plain"}}
+	if c.JWT != nil && c.JWT.BrowserSSE {
+		browser.SSEPaths = map[string]string{milestoneBrowserEvents: "demo"}
+	}
+	public, err := runtime.NewPublicFrontend(publichttp.Config{Addr: c.HTTPS, Certificate: pair.Certificate, CertificateUntil: until, Authorities: []string{c.HTTPS}, Upstream: "https://127.0.0.1:1", UpstreamRoots: roots, UpstreamRootsUntil: until, FrontendCSP: "script-src 'self'; connect-src 'self'; frame-ancestors 'none'", ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32768, MaxHeaderFields: 100, MaxRequestLineBytes: 8192, Browser: browser})
 	if err != nil {
 		return err
 	}

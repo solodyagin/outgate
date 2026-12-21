@@ -30,8 +30,9 @@ def main():
     lifecycle = parser.add_mutually_exclusive_group()
     lifecycle.add_argument("--revocations", action="store_true", help="publish a session revoke and restart the protected profile")
     lifecycle.add_argument("--managed-jwks", action="store_true", help="rotate the HTTPS delegation JWKS")
+    lifecycle.add_argument("--browser-sse", action="store_true", help="revoke an active public browser SSE session")
     args = parser.parse_args()
-    if args.revocations or args.managed_jwks:
+    if args.revocations or args.managed_jwks or args.browser_sse:
         if args.mixed:
             parser.error("issuer lifecycle checks require the protected profile")
         args.protected = True
@@ -99,8 +100,10 @@ def main():
                               "-jwt-jwks-ca", str(keys / "jwks-ca.pem")]
             else:
                 provision += ["-jwt-delegation-key", str(keys / "delegation.pem")]
-        if args.revocations:
+        if args.revocations or args.browser_sse:
             provision += ["-issuer-publisher-binary", str(caller_bin)]
+        if args.browser_sse:
+            provision += ["-browser-sse"]
         subprocess.run(provision, check=True, capture_output=True)
         assert subprocess.run(provision, capture_output=True).returncode != 0, "provision overwrote installation"
         for binary in (gateway_bin, service_bin):
@@ -180,6 +183,8 @@ def main():
             try:
                 running = start_pair()
                 assert request("/unknown")[0] == 404
+                if not args.browser_sse:
+                    assert request("/protected/events")[0] == 404, "browser SSE enabled by default"
                 print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
                 if args.mixed or args.protected:
                     assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
@@ -206,6 +211,9 @@ def main():
                     rotate = [str(caller_bin), "rotate", str(installation), service, public, str(keys)]
                     subprocess.run(rotate, env=env, check=True, timeout=50)
                     print("PASS managed HTTPS JWKS rotation at gateway and recipient", flush=True)
+                if args.browser_sse:
+                    subprocess.run([str(caller_bin), "browser-sse", str(installation), public, str(keys)], env=env, check=True, timeout=40)
+                    print("PASS protected HTTPS SSE, targeted session revoke and surviving sibling stream", flush=True)
                 stop_pair(running)
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:

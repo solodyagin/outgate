@@ -4,20 +4,20 @@
 
 ## Точка продолжения
 
-- **Задача:** привязать защищённый публичный SSE к проверенной пользовательской сессии и native stream lifetime.
-- **Результат:** в SDK `bd5635b` добавлен opt-in `PublicConfig.Session` на точных GET-маршрутах. Приложение аутентифицирует браузер и вызывает `delivery.BindUserSession` до запуска handler. SDK удерживает ограниченный слот, перепроверяет исходный gateway/recipient binding и отзыв сессии, соблюдает сроки JWT, peer certificate и абсолютный лимит 15 минут. На HTTP/3 истечение допуска или отзыв вызывает native reset конкретного stream. [SDK public session API](https://github.com/solodyagin/outgate-sdk/blob/bd5635b470d026e43a22f8c42122b51c51db0235/delivery/public-session.md).
-- **Незавершённое:** обновление SDK pins, подключение browser JWT и role policy в service-template, публичный HTTPS E2E через gateway CLI, WebSocket/Hijack и per-session quotas остаются.
-- **Проверки:** SDK full runner прошёл 11 проверок. Windows build и test compile `delivery` и `client` прошли. Настоящий reverse HTTP/3 с регистрацией и recipient SQLite проверил продление, отзыв sid, истечение, отказ при потере свежего snapshot и изоляцию потока на той же QUIC-сессии. Fixture аутентификации представляет доверенное приложение.
-- **Блокеры:** сквозной CLI использует прежние pins. Интеграция требует обновления и проверки закреплённого graph. Wire и зависимости сохранены.
-- **Следующий шаг:** закрепить SDK с `BindUserSession` в service-template, связать привязку с проверенными browser JWT и провести E2E через публичный HTTPS и reverse QUIC.
+- **Задача:** подключить проверенный browser JWT к публичному SSE в loopback-профиле и подтвердить точечный отзыв через два процесса.
+- **Результат:** `provision-demo -browser-sse` явно включает `GET /protected/events`. Gateway разрешает SSE для точного маршрута `demo` и origin установки. Service-template проверяет access JWT и роль `reader`, привязывает сессию через `delivery.BindUserSession` и использует durable user revocations при допуске и продлении. SDK ограничивает SSE восемью активными потоками на экземпляр и сбрасывает исходный native HTTP/3 stream при отзыве, истечении или потере актуального допуска.
+- **Незавершённое:** production launcher, per-session quotas, WebSocket/Hijack, native Windows приёмка и запуск из браузера. Сквозная клиентская проверка использует HTTP/2 Bearer-запросы.
+- **Проверки:** Linux CLI `--browser-sse` и `--protected`, 18 проверок gateway, template race/vet, module integrity, Linux и Windows compiled SBOM, MIT notice, govulncheck без находок, Windows build и test compile затронутых пакетов. Реальный mTLS отзыв закрывает нужный поток после продления первоначального допуска, блокирует повторное открытие и сохраняет соседний поток. Без флага SSE маршрут отвечает 404.
+- **Блокеры:** для loopback SSE блокеров нет. Native Windows и браузерную проверку следует выполнить в соответствующих средах.
+- **Следующий шаг:** добавить лимит потоков на проверенный `issuer + sid` с удержанием слота до фактического завершения каждого потока. Проверить исчерпание, освобождение и независимость сессий на том же транспорте.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | `358c56a` | Durable issuer metadata и отзыв активного signed SSE | `v0.0.0-20261213094659-06f7c54fa6c6` |
+| Gateway | Коммит с этой редакцией статуса | Явное включение защищённого публичного SSE и HTTPS E2E | `v0.0.0-20261213094659-06f7c54fa6c6` |
 | SDK | `bd5635b` | Browser session binding и native SSE reset | — |
-| Service template | `23e0429` | Lifecycle managed issuer для `/protected` | `v0.0.0-20261221104404-be805e170f9e` |
+| Service template | `17cf0c7` | JWT, проверенный пользовательский контекст и обновление допуска SSE | `v0.0.0-20261221203255-bd5635b470d0` |
 
 SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
@@ -48,7 +48,7 @@ SDK и template хранятся в отдельных репозиториях.
 | Admin API, аудит и управление | 10 | 1 | OpenAPI и durable mutation/operation/outbox primitives; [Admin contract](admin-openapi.yaml), [control state](../internal/controlstate/README.md). Нет законченного management listener/RBAC/операций и внешнего аудита. |
 | Admin Web / BFF | 7 | 0 | Есть [schema конфигурации](admin-web.schema.json). Рабочая веб-консоль, OIDC/BFF и редактор прав в исходниках не обнаружены. |
 | Хранилища и recovery | 8 | 2 | SQLite control/replay/revocations, migrations и recovery fences; [control state](../internal/controlstate/README.md). Обязательные PostgreSQL adapters, offline migration между backend и общий suite не завершены. |
-| Публичный ingress и browser integration | 5 | 2 | HTTPS→QUIC, SPA и browser policy tests. Общий SDK handler подключён к [loopback-профилю](public-http-milestone.md) с реальными credential и replay sources. Внешний strip, сессионный контроль SSE/WS, public quotas и trusted proxies остаются. |
+| Публичный ingress и browser integration | 5 | 2 | HTTPS→QUIC, SPA и browser policy tests. [Loopback-профиль](public-http-milestone.md) использует durable credential/replay sources и поддерживает защищённый SSE с отзывом. Внешний strip, сессионный контроль WebSocket, public quotas и trusted proxies остаются. |
 | Launcher, service-template и стенд | 5 | 2 | [Стенд](public-http-milestone.md) с явным provisioning поддерживает public-only и смешанный профили. Общий YAML launcher, JWT bootstrap и production acceptance остаются. |
 | Эксплуатация, платформы и release acceptance | 5 | 1 | Есть CI definitions Linux/Windows и исторические native milestones. Не подтверждены текущая полная двухплатформенная приёмка, нагрузочные цели, metrics/audit wiring, runbooks и release artifacts; [критерии](acceptance-matrix.md). |
 
@@ -91,6 +91,7 @@ SDK и template хранятся в отдельных репозиториях.
 | CLI issuer lifecycle | PASS: Linux E2E `--managed-jwks` и `--revocations`, gateway full, template race/vet, Windows cross-compile | Gateway в коммите с этой редакцией статуса и template `23e0429`. Реальная HTTPS-ротация delegation keys и mTLS публикация с durable receipt. Отзыв сохраняется после перезапуска обоих процессов со штатным recovery. Проверка ограничена loopback и короткими HTTP-обменами. |
 | Durable issuer metadata и отзыв активного SSE | PASS: gateway full (18), Windows build/test compile | Gateway `358c56a`. SQLite checkpoint отвергает откат revision и потерю retirement после повторного открытия. SDK mTLS публикация закрывает отозванный подписанный HTTP/2 SSE-поток на gateway. Соседний поток остаётся доступен, повторного dispatch нет. Получатель в SSE-тесте контролируемый. |
 | Публичное SSE в SDK | PASS: SDK full (11), Windows build/test compile | SDK `bd5635b`. Native reverse HTTP/3 и SQLite подтверждают закрытие конкретного SSE-потока после отзыва, по сроку и при потере свежести. Тест использует доверенный fixture вместо прикладного browser JWT и проверяет сохранение соседнего потока. Gateway и template используют прежние pins. |
+| Защищённое публичное SSE в CLI | PASS: Linux E2E `--browser-sse` и `--protected`, gateway full (18), template race/vet, Linux/Windows SBOM, govulncheck, Windows build/test compile | Ревизии в срезе выше. После реального 120s recovery два HTTPS/HTTP/2 потока идут через reverse QUIC/HTTP3. Проверены JWT, роль, Origin, 404 без opt-in, отказ после отзыва и изоляция активного потока при mTLS-публикации `sid`. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.

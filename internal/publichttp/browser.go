@@ -21,6 +21,8 @@ type BrowserConfig struct {
 	APIInlineTypes []string                `json:"api_inline_mime_types"`
 	CookieOwners   map[string]string       `json:"cookie_owners"`
 	CookiePolicies map[string]CookiePolicy `json:"cookie_policies"`
+	// SSEPaths binds exact tunnel paths to service IDs with session-aware delivery.
+	SSEPaths map[string]string `json:"-"`
 }
 
 type CookiePolicy struct {
@@ -33,6 +35,7 @@ type browserPolicy struct {
 	origins map[string]bool
 	inline  map[string]bool
 	cookies map[string]ownedCookie
+	sse     map[string]string
 }
 
 type ownedCookie struct {
@@ -47,6 +50,13 @@ func newBrowserPolicy(c BrowserConfig) (*browserPolicy, error) {
 		return nil, ErrConfig
 	}
 	p := &browserPolicy{origins: make(map[string]bool), inline: make(map[string]bool), cookies: make(map[string]ownedCookie)}
+	p.sse = make(map[string]string, len(c.SSEPaths))
+	for path, service := range c.SSEPaths {
+		if normalized, err := v1.NormalizePrefix(path); err != nil || normalized != path || path == "/" || !peeridentity.ValidID(service, 64) {
+			return nil, ErrConfig
+		}
+		p.sse[path] = service
+	}
 	for _, origin := range c.AllowedOrigins {
 		u, err := url.Parse(origin)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || !httpguts.ValidHostHeader(u.Host) || origin != "https://"+u.Host {
@@ -130,7 +140,7 @@ func (p *browserPolicy) allowRequest(r *http.Request) bool {
 	return len(origins) == 1 && p.origins[origins[0]]
 }
 
-func (p *browserPolicy) response(r *http.Response, route registry.Decision, host, rawURI string) error {
+func (p *browserPolicy) response(r *http.Response, route registry.Decision, host, rawURI string, allowSSE bool) error {
 	contentTypes := r.Header.Values("Content-Type")
 	media := ""
 	if len(contentTypes) == 1 {
@@ -138,7 +148,7 @@ func (p *browserPolicy) response(r *http.Response, route registry.Decision, host
 			media = parsed
 		}
 	}
-	if media == "text/event-stream" {
+	if media == "text/event-stream" && (!allowSSE || r.StatusCode != http.StatusOK) {
 		return errPublicStream
 	}
 	var cookies []string
@@ -153,7 +163,9 @@ func (p *browserPolicy) response(r *http.Response, route registry.Decision, host
 	}
 	if route.Prefix != "/" {
 		r.Header.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-		if !p.inline[media] {
+		if media == "text/event-stream" {
+			r.Header.Set("Cache-Control", "no-store")
+		} else if !p.inline[media] {
 			r.Header.Set("Content-Type", "application/octet-stream")
 			r.Header.Set("Content-Disposition", "attachment")
 		}
