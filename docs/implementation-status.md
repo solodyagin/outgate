@@ -4,19 +4,19 @@
 
 ## Точка продолжения
 
-- **Задача:** подключить доверенный источник issuer metadata и проверить завершение активной пользовательской сессии после durable revoke.
-- **Результат:** gateway получает наблюдения из защищённых файлов issuer и сохраняет принятые revision, время наблюдения и историю retirement в SQLite checkpoint. После рестарта он отклоняет откат и исчезновение retirement. `deployment.OpenIssuerPublicationSources` привязывает одну authority к публикации и filtered GET. Checkpoint сохраняет историю, а lease приходит из свежего наблюдения issuer. См. [настройку источника](../internal/deployment/issuer-metadata.md).
-- **Незавершённое:** issuer должен публиковать реальные метаданные своего хранилища. Сетевой адаптер источника, issuer key management, общий production launcher, пользовательские browser SSE/WS и сквозное завершение через reverse QUIC остаются.
-- **Проверки:** gateway full runner прошёл 18 проверок. Windows build и test compile затронутых пакетов прошли. SDK mTLS POST и filtered GET используют durable metadata provider в интеграции. Реальная HTTP/2 SSE-проверка подтверждает остановку отозванной подписанной сессии и работу соседнего потока. Транспорт получателя в этом тесте контролируемый.
-- **Блокеры:** production требует отдельно защищённых каталога handoff и checkpoint DB и независимо закреплённых epoch/revision floor. Wire, зависимости и SDK pins сохранены.
-- **Следующий шаг:** связать browser session binding и native transport lifetime с отзывами в сквозном профиле.
+- **Задача:** привязать защищённый публичный SSE к проверенной пользовательской сессии и native stream lifetime.
+- **Результат:** в SDK `bd5635b` добавлен opt-in `PublicConfig.Session` на точных GET-маршрутах. Приложение аутентифицирует браузер и вызывает `delivery.BindUserSession` до запуска handler. SDK удерживает ограниченный слот, перепроверяет исходный gateway/recipient binding и отзыв сессии, соблюдает сроки JWT, peer certificate и абсолютный лимит 15 минут. На HTTP/3 истечение допуска или отзыв вызывает native reset конкретного stream. [SDK public session API](https://github.com/solodyagin/outgate-sdk/blob/bd5635b470d026e43a22f8c42122b51c51db0235/delivery/public-session.md).
+- **Незавершённое:** обновление SDK pins, подключение browser JWT и role policy в service-template, публичный HTTPS E2E через gateway CLI, WebSocket/Hijack и per-session quotas остаются.
+- **Проверки:** SDK full runner прошёл 11 проверок. Windows build и test compile `delivery` и `client` прошли. Настоящий reverse HTTP/3 с регистрацией и recipient SQLite проверил продление, отзыв sid, истечение, отказ при потере свежего snapshot и изоляцию потока на той же QUIC-сессии. Fixture аутентификации представляет доверенное приложение.
+- **Блокеры:** сквозной CLI использует прежние pins. Интеграция требует обновления и проверки закреплённого graph. Wire и зависимости сохранены.
+- **Следующий шаг:** закрепить SDK с `BindUserSession` в service-template, связать привязку с проверенными browser JWT и провести E2E через публичный HTTPS и reverse QUIC.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса, поверх `8d33ad4` | Durable issuer metadata и отзыв активного signed SSE | `v0.0.0-20261213094659-06f7c54fa6c6` |
-| SDK | `be805e1` | Ревизия SDK в checkout, исходники без изменений в текущей задаче | — |
+| Gateway | `358c56a` | Durable issuer metadata и отзыв активного signed SSE | `v0.0.0-20261213094659-06f7c54fa6c6` |
+| SDK | `bd5635b` | Browser session binding и native SSE reset | — |
 | Service template | `23e0429` | Lifecycle managed issuer для `/protected` | `v0.0.0-20261221104404-be805e170f9e` |
 
 SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
@@ -89,7 +89,8 @@ SDK и template хранятся в отдельных репозиториях.
 | CLI mixed delivery: gateway full runner | PASS: 18 проверок в повторном прогоне | Первый прогон остановился на `unexpected EOF` в HTTP/1 SSE race test. Три целевых race-повтора прошли. |
 | CLI protected route и обе регрессии | PASS: три Linux CLI E2E, 18 проверок gateway, template race/vet, Windows cross-compile | Отдельные access и delegation JWT keys. Штатные 120s recovery barriers, SQLite user snapshots и recipient replay commits. Отказ по audience/actor/roles, несовпадению claims/headers и при отсутствии credentials. Сквозная публикация отзыва и ротация не выполнялись. |
 | CLI issuer lifecycle | PASS: Linux E2E `--managed-jwks` и `--revocations`, gateway full, template race/vet, Windows cross-compile | Gateway в коммите с этой редакцией статуса и template `23e0429`. Реальная HTTPS-ротация delegation keys и mTLS публикация с durable receipt. Отзыв сохраняется после перезапуска обоих процессов со штатным recovery. Проверка ограничена loopback и короткими HTTP-обменами. |
-| Durable issuer metadata и отзыв активного SSE | PASS: gateway full (18), Windows build/test compile | Gateway в коммите с этой редакцией статуса. SQLite checkpoint отвергает откат revision и потерю retirement после повторного открытия. SDK mTLS публикация закрывает отозванный подписанный HTTP/2 SSE-поток на gateway. Соседний поток остаётся доступен, повторного dispatch нет. Получатель в SSE-тесте контролируемый. |
+| Durable issuer metadata и отзыв активного SSE | PASS: gateway full (18), Windows build/test compile | Gateway `358c56a`. SQLite checkpoint отвергает откат revision и потерю retirement после повторного открытия. SDK mTLS публикация закрывает отозванный подписанный HTTP/2 SSE-поток на gateway. Соседний поток остаётся доступен, повторного dispatch нет. Получатель в SSE-тесте контролируемый. |
+| Публичное SSE в SDK | PASS: SDK full (11), Windows build/test compile | SDK `bd5635b`. Native reverse HTTP/3 и SQLite подтверждают закрытие конкретного SSE-потока после отзыва, по сроку и при потере свежести. Тест использует доверенный fixture вместо прикладного browser JWT и проверяет сохранение соседнего потока. Gateway и template используют прежние pins. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.
