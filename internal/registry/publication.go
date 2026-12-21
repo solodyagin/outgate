@@ -11,6 +11,38 @@ import (
 
 var ErrPublicationUnavailable = errors.New("registry publication requires verified resync")
 
+// CommitActivationAuthorized publishes an explicitly authorized activation only
+// after persistence succeeds. The candidate retains real live readiness handles;
+// no synthetic registration or ready assertion is created for provisioning.
+func (r *Registry) CommitActivationAuthorized(service, path string, persist func([]byte, uint64) error) error {
+	if persist == nil {
+		return ErrInvalid
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.checkRevision(r.revision); err != nil {
+		return err
+	}
+	if r.state(service, path) == Active {
+		return nil
+	}
+	candidate := r.registrationCandidate()
+	if err := candidate.ActivateAuthorized(service, path, r.revision); err != nil {
+		return err
+	}
+	data, err := candidate.MarshalSnapshot()
+	if err != nil {
+		return err
+	}
+	r.pendingPublication, r.publicationBlocked = candidate, true
+	if err := persist(data, r.revision); err != nil {
+		return err
+	}
+	r.publishRegistration(candidate)
+	r.pendingPublication, r.publicationBlocked = nil, false
+	return nil
+}
+
 // CommitRegistrationAuthorized serializes candidate creation, persistence and
 // live publication. persist must atomically commit the snapshot and its audit /
 // revision, rechecking admission permissions in that transaction. It runs under

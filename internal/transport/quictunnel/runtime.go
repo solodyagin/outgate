@@ -219,6 +219,12 @@ func (r *SQLiteRuntime) Session(handle *registry.Session) (*BoundSession, error)
 
 func (r *SQLiteRuntime) Routes() *registry.Registry { return r.owner.Routes() }
 
+// ActivateProvisioned executes a caller-authorized installation plan; callers
+// must not expose it as an unauthenticated remote mutation.
+func (r *SQLiteRuntime) ActivateProvisioned(ctx context.Context, service, path string) error {
+	return r.owner.ActivateProvisioned(ctx, service, path)
+}
+
 // ControlStore/ReplayStore may be used by other runtime components; only this
 // runtime closes them, after its sessions and callbacks actually finish.
 // Other registration transports must use a future shared lifecycle owner, not

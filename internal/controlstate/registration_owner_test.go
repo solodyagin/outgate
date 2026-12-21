@@ -277,3 +277,45 @@ func TestRegistrationOwnerResyncRejectsRollbackAndCorruption(t *testing.T) {
 	must(t, err)
 	must(t, owner.Resync(t.Context()))
 }
+
+func TestProvisionedActivationPersistsAndFailsClosedOnOutboxFailure(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "commit", true: "audit_failure"}[fail], func(t *testing.T) {
+			s, cfg, owner := registrationOwnerFixture(t)
+			lease, reg := ownerLease(t, s, "reports-1")
+			registered, err := owner.Register(t.Context(), lease, reg, registry.QUIC)
+			must(t, err)
+			_, err = owner.Routes().BindTransport(registered.Session, reg, registry.QUIC)
+			must(t, err)
+			must(t, owner.Routes().SetReady(registered.Session, true))
+			before, err := s.LoadRegistry(t.Context(), cfg, 0)
+			must(t, err)
+			if fail {
+				s.config.MaxOutboxEvents = 1
+			}
+			err = owner.ActivateProvisioned(t.Context(), reg.ServiceID, reg.Paths[0])
+			if fail {
+				if !errors.Is(err, ErrOutboxFull) {
+					t.Fatal(err)
+				}
+				after, err := s.LoadRegistry(t.Context(), cfg, 0)
+				must(t, err)
+				if !bytes.Equal(before.Data, after.Data) || before.Revision != after.Revision {
+					t.Fatal("partial activation committed")
+				}
+				if owner.Routes().CanDispatch(registered.Session) == nil {
+					t.Fatal("uncertain activation opened dispatch")
+				}
+				return
+			}
+			must(t, err)
+			after, err := s.LoadRegistry(t.Context(), cfg, before.Revision+1)
+			must(t, err)
+			live, err := owner.Routes().MarshalSnapshot()
+			must(t, err)
+			if !bytes.Equal(live, after.Data) {
+				t.Fatal("activation was not durable")
+			}
+		})
+	}
+}

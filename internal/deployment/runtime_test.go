@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"github.com/solodyagin/outgate/internal/controlstate"
 	"github.com/solodyagin/outgate/internal/gateway"
 	"github.com/solodyagin/outgate/internal/registry"
+	"github.com/solodyagin/outgate/internal/tlsfiles"
 )
 
 // State, security, transport and shared resources come from the same YAML.
@@ -129,6 +132,42 @@ func TestSharedIngressPlanOpensProvisionedRuntime(t *testing.T) {
 	// No 120s replay warmup is skipped, and no signed business exchange is claimed.
 	if runtime.Ready(t.Context()) == nil {
 		t.Fatal("unstarted/warming runtime ready")
+	}
+	// Exercise actual HTTPS/QUIC socket ownership against the provisioned stores.
+	// Public traffic must still fail closed throughout replay recovery.
+	service, err := net.Listen("tcp", "127.0.0.1:0")
+	check(err)
+	defer service.Close()
+	packet, err := net.ListenPacket("udp", "127.0.0.1:0")
+	check(err)
+	defer packet.Close()
+	frontend, err := net.Listen("tcp", "127.0.0.1:0")
+	check(err)
+	defer frontend.Close()
+	processContext, stopProcess := context.WithCancel(t.Context())
+	defer stopProcess()
+	done := make(chan error, 1)
+	go func() { done <- serveIngress(processContext, runtime, public, service, packet, frontend, nil) }()
+	trust, _, err := tlsfiles.LoadRoots(t.Context(), obj(v, "auth")["service_ca_file"].(string))
+	check(err)
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: trust, ServerName: "gateway.example.com"}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	request, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+frontend.Addr().String()+"/api/hello", nil)
+	check(err)
+	request.Host = "gateway.example.com:8443"
+	response, err := client.Do(request)
+	check(err)
+	check(response.Body.Close())
+	if response.StatusCode != 503 {
+		t.Fatal("process bypassed durable replay recovery", response.StatusCode)
+	}
+	stopProcess()
+	select {
+	case err := <-done:
+		check(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("actual ingress process did not stop")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

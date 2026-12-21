@@ -72,6 +72,7 @@ type Runtime struct {
 	closeErr                       error
 	routes                         *registry.Registry
 	publicResolve                  func(context.Context, registry.Decision, string, string) (http.RoundTripper, error)
+	activateProvisioned            func(context.Context, string, string) error
 	outgoing                       *outgoingPublicationSource
 	publications                   []OutgoingPublication
 	stopPublications               context.CancelFunc
@@ -185,6 +186,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	server.TLSConfig.SessionTicketsDisabled = true
 	runtime := newRuntime(tunnel, server, config.Connections, config.MaxRequests)
 	runtime.routes = tunnel.Routes()
+	runtime.activateProvisioned = tunnel.ActivateProvisioned
 	runtime.publicResolve = publicResolver(tunnel.ControlStore(), func(session *registry.Session) (publicTransport, error) {
 		bound, err := tunnel.Session(session)
 		if err != nil {

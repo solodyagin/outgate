@@ -69,6 +69,34 @@ func copyRegistryConfig(config registry.Config) registry.Config {
 // handles survive later registrations and verified resync.
 func (o *RegistrationOwner) Routes() *registry.Registry { return o.routes }
 
+// ActivateProvisioned is for an explicit trusted deployment activation plan,
+// not an unauthenticated Admin endpoint. It waits for real version coverage and
+// readiness and commits snapshot/revision/audit before opening route selection.
+func (o *RegistrationOwner) ActivateProvisioned(ctx context.Context, service, path string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.routes.CommitActivationAuthorized(service, path, func(data []byte, previous uint64) error {
+		revision, err := o.store.Revision(ctx)
+		if err != nil {
+			return err
+		}
+		if revision < o.minimum {
+			return ErrUnavailable
+		}
+		o.minimum = revision
+		id, err := uuid.NewV7()
+		if err != nil {
+			return ErrUnavailable
+		}
+		change := Change{OperationID: id.String(), Actor: "deployment:provisioned-activation", ExpectedRevision: revision, Reason: "explicit provisioned route activation"}
+		committed, err := o.store.CommitRegistry(ctx, change, o.config, data, &previous)
+		if err == nil {
+			o.minimum = committed.Revision
+		}
+		return err
+	})
+}
+
 // ControlStore is the same store that acquired the admission lease.
 func (o *RegistrationOwner) ControlStore() *Store { return o.store }
 

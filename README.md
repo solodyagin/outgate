@@ -111,3 +111,8 @@ Production-развёртывание требует полного соотве
 ## Лицензия
 
 MIT. См. [LICENSE](LICENSE).
+
+Для ограниченного локального сквозного запуска двух процессов с настоящими
+mTLS/grant, QUIC/HTTP3 и SQLite используйте
+[public HTTP milestone](docs/public-http-milestone.md). Он включает executable,
+явный provisioning и template CLI, но не полный production launcher.

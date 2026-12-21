@@ -1,0 +1,255 @@
+package deployment
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	v1 "github.com/solodyagin/outgate-sdk/protocol/v1"
+	"github.com/solodyagin/outgate-sdk/replay"
+	"github.com/solodyagin/outgate/internal/controlstate"
+	"github.com/solodyagin/outgate/internal/gateway"
+	"github.com/solodyagin/outgate/internal/keyring"
+	"github.com/solodyagin/outgate/internal/publichttp"
+	"github.com/solodyagin/outgate/internal/registry"
+	"github.com/solodyagin/outgate/internal/servicecall"
+	"github.com/solodyagin/outgate/internal/tlsfiles"
+	"github.com/solodyagin/outgate/internal/transport/quictunnel"
+)
+
+const MilestoneProfile = "public-http-milestone-v1"
+
+var ErrMilestone = errors.New("outgate: public HTTP milestone unavailable")
+
+// MilestoneInstallation is a separate, deliberately bounded installation
+// contract. It does not accept or ignore settings from the full production YAML.
+// Only loopback listeners and one explicitly provisioned public route are served.
+type MilestoneInstallation struct {
+	Profile         string    `json:"profile"`
+	HTTPS           string    `json:"https"`
+	QUIC            string    `json:"quic"`
+	ServiceHTTPS    string    `json:"service_https"`
+	ControlEpoch    [32]byte  `json:"control_epoch"`
+	ReplayEpoch     [32]byte  `json:"replay_epoch"`
+	ValidUntil      time.Time `json:"valid_until"`
+	MinimumRevision uint64    `json:"minimum_revision"`
+}
+
+func loopbackAddress(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	ip := net.ParseIP(host)
+	number, portErr := strconv.ParseUint(port, 10, 16)
+	return err == nil && ip != nil && ip.IsLoopback() && portErr == nil && number > 0 && strconv.FormatUint(number, 10) == port
+}
+
+func (c MilestoneInstallation) validate() error {
+	if c.Profile != MilestoneProfile || !loopbackAddress(c.HTTPS) || !loopbackAddress(c.QUIC) || !loopbackAddress(c.ServiceHTTPS) || c.HTTPS == c.ServiceHTTPS || c.ControlEpoch == ([32]byte{}) || c.ReplayEpoch == ([32]byte{}) || c.ControlEpoch == c.ReplayEpoch || c.MinimumRevision == 0 || !time.Now().Before(c.ValidUntil) {
+		return ErrMilestone
+	}
+	return nil
+}
+
+func loadMilestone(name string) (MilestoneInstallation, string, error) {
+	var c MilestoneInstallation
+	root, err := filepath.Abs(filepath.Dir(name))
+	if err != nil {
+		return c, "", ErrMilestone
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		return c, "", ErrMilestone
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > v1.MaxControlBytes {
+		return c, "", ErrMilestone
+	}
+	b, err := io.ReadAll(io.LimitReader(f, v1.MaxControlBytes+1))
+	if err != nil || len(b) > v1.MaxControlBytes || v1.ValidateControlJSON(b) != nil {
+		return c, "", ErrMilestone
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(b, &fields) != nil || len(fields) != 8 {
+		return c, "", ErrMilestone
+	}
+	for _, key := range []string{"profile", "https", "quic", "service_https", "control_epoch", "replay_epoch", "valid_until", "minimum_revision"} {
+		if fields[key] == nil {
+			return c, "", ErrMilestone
+		}
+	}
+	// Wire helper rejects duplicates; disallow unknown installation settings.
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&c) != nil || c.validate() != nil {
+		return c, "", ErrMilestone
+	}
+	return c, root, nil
+}
+
+func milestoneState(root string, c MilestoneInstallation) (controlstate.Config, registry.Config, replay.SQLiteConfig) {
+	control := controlstate.Config{Path: filepath.Join(root, "control.db"), Epoch: c.ControlEpoch, Services: map[string][]string{"demo": {"/hello"}}, CredentialRevocations: &controlstate.CredentialRevocationConfig{Recipients: map[string][]string{"demo": {"demo", "gateway"}}, Capacity: 1024, MaxBatch: 128}}
+	routes := registry.Config{ReservedAPIPrefixes: []string{"/hello"}, Services: map[string]registry.ServiceConfig{"demo": {AllowedPaths: []string{"/hello"}, Rollout: registry.Rollout{Stable: "1.0.0"}}}}
+	replayConfig := replay.SQLiteConfig{Path: filepath.Join(root, "replay.db"), Namespace: "outgate:gateway", Epoch: c.ReplayEpoch, Capacity: 2000, CallerCapacity: 1000, AdmittedRPS: 1}
+	return control, routes, replayConfig
+}
+
+// RunMilestone runs the explicit loopback milestone. Production launch remains
+// separately guarded; no full YAML, remote Admin, signed delivery, SSE or WS is
+// enabled here. Grant, revocation, replay and registration providers are real.
+func RunMilestone(ctx context.Context, name string) (failure error) {
+	if ctx == nil {
+		return ErrMilestone
+	}
+	c, root, err := loadMilestone(name)
+	if err != nil {
+		return err
+	}
+	stage := "tls"
+	defer func() {
+		if failure != nil {
+			failure = fmt.Errorf("%w: %s", ErrMilestone, stage)
+		}
+	}()
+	pair, err := tlsfiles.LoadServer(ctx, filepath.Join(root, "gateway.pem"), filepath.Join(root, "gateway-key.pem"))
+	if err != nil {
+		return err
+	}
+	roots, rootsUntil, err := tlsfiles.LoadRoots(ctx, filepath.Join(root, "ca.pem"))
+	if err != nil {
+		return err
+	}
+	for _, address := range []string{c.HTTPS, c.QUIC, c.ServiceHTTPS} {
+		host, _, _ := net.SplitHostPort(address)
+		if pair.Certificate.Leaf.VerifyHostname(host) != nil {
+			return ErrMilestone
+		}
+	}
+	until := minTimeMilestone(c.ValidUntil, minTimeMilestone(pair.ValidUntil, rootsUntil))
+	stage = "keys"
+	ring, err := keyring.Load(ctx, keyring.Config{Services: []string{"demo"}, Callers: map[string][]keyring.Reference{"demo": {{ID: "caller-1", SecretFile: filepath.Join(root, "caller.key")}}}, Recipients: map[string]keyring.Recipient{"demo": {ActiveKeyID: "recipient-1", Keys: []keyring.Reference{{ID: "recipient-1", SecretFile: filepath.Join(root, "recipient.key")}}}}, NotAfter: until})
+	if err != nil {
+		return err
+	}
+	defer ring.Close()
+	control, routes, replayConfig := milestoneState(root, c)
+	caps := append(v1.BaselineCapabilities(), "credential_generation", v1.QUICQuiescentFenceCapability)
+	policy := quictunnel.RegistrationPolicy{ProtocolMinor: 1, Capabilities: caps, RequiredCapabilities: caps,
+		Limits:    v1.RegisterAckLimits{MaxControlBytes: 65536, MaxChunkBytes: 32768, InitialWindowBytes: 65536, MaxHeaderBytes: 32768, MaxRawURIBytes: 8192, MaxInflight: 16, BufferBytes: 1 << 20},
+		Timeouts:  v1.RegisterAckTimeouts{RegisterMS: 10000, WriteMS: 10000, CancelAckMS: 10000, StatusIntervalMS: 5000, StatusStaleMS: 15000, DrainMS: 30000},
+		Readiness: v1.RegisterAckReadiness{Required: true, IntervalMS: 5000, TimeoutMS: 2000, StaleAfterMS: 15000, FailureThreshold: 3, SuccessThreshold: 2}}
+	limits := map[string]servicecall.CallerLimit{"demo": {PerSecond: 10, Burst: 20}}
+	config := gateway.Config{
+		Tunnel:       quictunnel.SQLiteRuntimeConfig{Control: control, Registry: routes, Replay: replayConfig, MinimumControlRevision: c.MinimumRevision, Certificate: pair.Certificate, ClientRoots: roots, Admission: quictunnel.DurableAdmissionConfig{TrustDomain: "outgate.test", Policy: policy, Limits: quictunnel.RegistrationLimits{PerServicePerMinute: 30, PerIPPerMinute: 30, MaxConcurrent: 2, MaxTrackedIPs: 16}}},
+		TunnelLimits: quictunnel.RuntimeLimits{MaxConnections: 4, ConnectionsPerIP: 4, MaxHandshakes: 2, HandshakesPerIP: 2, BufferBytes: 16 << 20, BufferBytesPerService: 8 << 20, ConnectionOverheadBytes: 65536, StreamReceiveWindow: 32768, ConnectionReceiveWindow: 131072},
+		Connections:  servicecall.ConnectionLimits{MaxConnections: 16, ConnectionsPerIP: 16}, MaxRequests: 16,
+		State: servicecall.StateConfig{Keys: ring.Keys, Callers: limits}, RecipientKeyIDs: ring.RecipientKeyIDs(), KeyHealth: ring.Health,
+		Service: servicecall.Config{AllowedAuthorities: []string{c.ServiceHTTPS}, GlobalRate: servicecall.GlobalRate{PerSecond: 10, Burst: 20}, CredentialRevocations: &servicecall.CredentialRevocationConfig{GlobalRate: servicecall.GlobalRate{PerSecond: 10, Burst: 20}, Callers: limits, MaxActive: 4,
+			Authorize: func(ctx context.Context, peer servicecall.Peer, grant controlstate.GrantRecord) (time.Time, error) {
+				// This immutable installation grants only this exact peer read permission.
+				// Endpoint independently rechecks real mTLS, grant, source and revocations.
+				if peer.ServiceID != "demo" || peer.InstanceID != "demo-1" || grant.CredentialGeneration != 1 {
+					return time.Time{}, servicecall.ErrForbidden
+				}
+				return ring.Health(ctx)
+			}}}}
+	stage = "runtime"
+	runtime, err := gateway.OpenSQLiteRuntime(ctx, config)
+	if err != nil {
+		return err
+	}
+	defer runtime.Shutdown(context.Background())
+	stage = "public"
+	public, err := runtime.NewPublicFrontend(publichttp.Config{Addr: c.HTTPS, Certificate: pair.Certificate, CertificateUntil: until, Authorities: []string{c.HTTPS}, Upstream: "https://127.0.0.1:1", UpstreamRoots: roots, UpstreamRootsUntil: until, FrontendCSP: "script-src 'self'; connect-src 'self'; frame-ancestors 'none'", ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32768, MaxHeaderFields: 100, MaxRequestLineBytes: 8192, Browser: &publichttp.BrowserConfig{AllowedOrigins: []string{"https://" + c.HTTPS}, APIInlineTypes: []string{"text/plain"}}})
+	if err != nil {
+		return err
+	}
+	var activatedRoute atomic.Bool
+	original := public.Handler
+	public.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hello" || r.Method != "GET" || r.Header.Get("Upgrade") != "" {
+			http.NotFound(w, r)
+			return
+		}
+		if !activatedRoute.Load() {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		original.ServeHTTP(w, r)
+	})
+	stage = "listeners"
+	var lc net.ListenConfig
+	service, err := lc.Listen(ctx, "tcp", c.ServiceHTTPS)
+	if err != nil {
+		return err
+	}
+	defer service.Close()
+	packet, err := lc.ListenPacket(ctx, "udp", c.QUIC)
+	if err != nil {
+		return err
+	}
+	defer packet.Close()
+	frontend, err := lc.Listen(ctx, "tcp", c.HTTPS)
+	if err != nil {
+		return err
+	}
+	defer frontend.Close()
+	serveCtx, stopServing := context.WithCancel(ctx)
+	defer stopServing()
+	activationFailure := make(chan error, 1)
+	activateCtx, cancel := context.WithCancel(serveCtx)
+	activated := make(chan struct{})
+	go func() {
+		defer close(activated)
+		timer := time.NewTicker(time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-activateCtx.Done():
+				return
+			case <-timer.C:
+				if runtime.Ready(activateCtx) != nil {
+					continue
+				}
+				err := runtime.ActivateProvisioned(activateCtx, "demo", "/hello")
+				if err == nil {
+					activatedRoute.Store(true)
+					return
+				}
+				if !errors.Is(err, registry.ErrConflict) && activateCtx.Err() == nil {
+					activationFailure <- err
+					stopServing()
+					return
+				}
+				// Pending real readiness can lag. Failed commits terminate this owner;
+				// no retry or resync is invented for uncertain durable outcomes.
+			}
+		}
+	}()
+	err = serveIngress(serveCtx, runtime, public, service, packet, frontend, func() { cancel(); <-activated })
+	cancel()
+	<-activated
+	select {
+	case activationErr := <-activationFailure:
+		return errors.Join(err, activationErr)
+	default:
+	}
+	return err
+}
+
+func minTimeMilestone(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}

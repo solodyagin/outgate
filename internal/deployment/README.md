@@ -128,6 +128,22 @@ QUIC и лимиты служебного HTTPS. Установочные пар
 требует подключения публичного и административного ingress, обязательных
 провайдеров, проверки покрытия launch-конфигурации и управления процессом.
 
+`SharedIngressPlan.RunIngress(ctx, base)` добавляет владение lifecycle публичного
+HTTPS, служебного HTTPS и QUIC. Метод открывает только существующие provisioned
+stores и привязывает все три сокета до старта serving. Отмена context или отказ
+любого listener останавливают композицию. Сначала завершаются публичные handlers,
+затем общий runtime; loaded key sources закрываются после actual cleanup.
+Общий graceful budget составляет 30 секунд. Зависший callback может задержать
+возврат: истечение бюджета не освобождает используемые им stores и sources.
+
+Это component API, а не production launcher. Вызывающая композиция по-прежнему
+отвечает за provisioning, authorities в `base`, отдельные management listeners
+и проверку полного профиля через `CheckProductionLaunch` перед открытием ресурсов.
+Метод не заменяет эту проверку, не создаёт CLI и не открывает готовность до штатного replay recovery. Проверены отмена,
+отказ listener, порядок завершения handlers и реальный SQLite/HTTPS/UDP lifecycle
+с отказом публичного запроса во время recovery; успешный сквозной ответ сервиса для отдельного explicit profile проверяется
+[public HTTP milestone](../../docs/public-http-milestone.md).
+
 ## Проверка полного профиля запуска
 
 `CheckProductionLaunch` принимает документ после `config.Parse` и проверяет
