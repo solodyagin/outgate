@@ -149,6 +149,45 @@ func evidenceTime(t time.Time) bool {
 	return !t.IsZero() && t.Unix() > 0 && t.Unix() <= maxUserRevocationSecond
 }
 
+func normalizeIssuerEvidence(e IssuerPublicationEvidence, p IssuerPublicationProfile, now time.Time) (IssuerPublicationEvidence, bool) {
+	if e.Epoch != p.Epoch || e.Revision < p.MinimumRevision || !evidenceTime(e.ObservedAt) ||
+		!evidenceTime(e.ValidUntil) || e.ObservedAt.After(now) || !now.Before(e.ValidUntil) ||
+		e.ValidUntil.After(e.ObservedAt.Add(5*time.Second)) || !evidenceTime(e.SessionsNotAfter) ||
+		!evidenceTime(e.AssertionsNotAfter) || len(e.RetiredKeys) > p.MaxRetiredKeys {
+		return IssuerPublicationEvidence{}, false
+	}
+	budget := 0
+	for _, key := range e.RetiredKeys {
+		budget += len(key.KeyID)
+		if !clean(key.KeyID, 256) || !evidenceTime(key.RetiredAt) || key.RetiredAt.After(e.ObservedAt) || budget > maxSecurityDocument {
+			return IssuerPublicationEvidence{}, false
+		}
+	}
+	e.ObservedAt = e.ObservedAt.UTC()
+	e.ValidUntil = e.ValidUntil.UTC()
+	e.SessionsNotAfter = e.SessionsNotAfter.UTC()
+	e.AssertionsNotAfter = e.AssertionsNotAfter.UTC()
+	e.RetiredKeys = append([]IssuerRetiredKey{}, e.RetiredKeys...)
+	for i := range e.RetiredKeys {
+		e.RetiredKeys[i].RetiredAt = e.RetiredKeys[i].RetiredAt.UTC()
+	}
+	slices.SortFunc(e.RetiredKeys, func(x, y IssuerRetiredKey) int {
+		if x.KeyID < y.KeyID {
+			return -1
+		}
+		if x.KeyID > y.KeyID {
+			return 1
+		}
+		return 0
+	})
+	for i := 1; i < len(e.RetiredKeys); i++ {
+		if e.RetiredKeys[i-1].KeyID == e.RetiredKeys[i].KeyID {
+			return IssuerPublicationEvidence{}, false
+		}
+	}
+	return e, true
+}
+
 func (a *IssuerPublicationAuthority) fail(s *issuerPublicationState) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -201,41 +240,15 @@ func (a *IssuerPublicationAuthority) observation(ctx context.Context, issuer str
 		a.fail(s)
 		return IssuerPublicationEvidence{}, 0, ErrUnavailable
 	}
-	if err != nil || attempt.Err() != nil || !now.Before(deadline) || now.Before(started) || e.Epoch != s.profile.Epoch || e.Revision < s.profile.MinimumRevision || !evidenceTime(e.ObservedAt) || !evidenceTime(e.ValidUntil) || e.ObservedAt.After(now) || !now.Before(e.ValidUntil) || e.ValidUntil.After(e.ObservedAt.Add(5*time.Second)) || !evidenceTime(e.SessionsNotAfter) || !evidenceTime(e.AssertionsNotAfter) || len(e.RetiredKeys) > s.profile.MaxRetiredKeys {
+	if err != nil || attempt.Err() != nil || !now.Before(deadline) || now.Before(started) {
 		return bad()
 	}
-	budget := 0
-	for _, key := range e.RetiredKeys {
-		budget += len(key.KeyID)
-		if !clean(key.KeyID, 256) || !evidenceTime(key.RetiredAt) || key.RetiredAt.After(e.ObservedAt) || budget > maxSecurityDocument {
-			return bad()
-		}
+	e, ok := normalizeIssuerEvidence(e, s.profile, now)
+	if !ok {
+		return bad()
 	}
-	e.ObservedAt = e.ObservedAt.UTC()
-	e.ValidUntil = e.ValidUntil.UTC()
-	e.SessionsNotAfter = e.SessionsNotAfter.UTC()
-	e.AssertionsNotAfter = e.AssertionsNotAfter.UTC()
-	e.RetiredKeys = slices.Clone(e.RetiredKeys)
-	if len(e.RetiredKeys) == 0 {
-		e.RetiredKeys = []IssuerRetiredKey{}
-	}
-	for i := range e.RetiredKeys {
-		e.RetiredKeys[i].RetiredAt = e.RetiredKeys[i].RetiredAt.UTC()
-	}
-	slices.SortFunc(e.RetiredKeys, func(x, y IssuerRetiredKey) int {
-		if x.KeyID < y.KeyID {
-			return -1
-		}
-		if x.KeyID > y.KeyID {
-			return 1
-		}
-		return 0
-	})
 	retired := make(map[string]time.Time, len(e.RetiredKeys))
 	for _, key := range e.RetiredKeys {
-		if _, exists := retired[key.KeyID]; exists {
-			return bad()
-		}
 		retired[key.KeyID] = key.RetiredAt
 	}
 	// Hash bounded normalized semantic metadata only. Refreshing a health lease

@@ -76,10 +76,9 @@ Shared SQLite gateway readiness also includes all configured issuer health.
 The low-level custom Authorize callback remains available as a separate trusted
 integration API, without pretending to supply this engine's metadata guards.
 
-This engine does not implement the upstream authenticated metadata protocol,
-durable issuer policy/key-management storage, historical bootstrap/import,
-protected policy reload, YAML/launcher configuration, or active user-stream close.
-Observe must be backed by that real authority before production launch. In-memory
-revision/generation checks supplement the independent durable source/floor and do
-not replace persistent anti-rollback state on restart. Native tests use an explicit
-test evidence source; they are not acceptance of an arbitrary remote issuer.
+For local issuer deployments, [the protected metadata handoff](../deployment/issuer-metadata.md)
+provides an `Observe` adapter with a durable SQLite continuity checkpoint.
+The issuer supplies current observations from its own session and key-management
+authority. Remote issuer transport, issuer key management and the complete
+production launcher remain separate. The checkpoint supplements the independent
+epoch and revision floor required for restoration.

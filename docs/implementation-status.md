@@ -4,18 +4,18 @@
 
 ## Точка продолжения
 
-- **Задача:** подключить управляемые ключи делегирования и mTLS публикацию пользовательских отзывов в защищённом CLI-профиле.
-- **Результат:** защищённый профиль может загружать delegation keys из явно заданного HTTPS JWKS с отдельным CA. Gateway и получатель используют независимые SDK issuer sources. Опциональный отдельный mTLS principal issuer получает собственный filtered GET для CAS и право публикации `sid` и `jti` для заданного issuer. SQLite обеспечивает commit, идемпотентный receipt и доставку отзыва в recipient snapshot. См. [стенд](public-http-milestone.md).
-- **Незавершённое:** браузерный access key закреплён на установку. Для общего production launcher остаются внешняя durable метаинформация issuer, доказательство постоянного retirement signing key, обновление прикладной политики и long-lived user sessions.
-- **Проверки:** gateway full runner прошёл 18 проверок. Template race/vet и Windows cross-compile обоих модулей прошли. Linux E2E с HTTPS JWKS подтвердил приём нового delegation key обоими процессами, отказ старому ключу и доступность браузерной ветки. Linux E2E публикации отзыва и перезапуска прошёл на итоговом профиле. Повтор команды вернул исходный receipt, после штатного восстановления отозванная сессия осталась закрыта в обеих ветках, независимая браузерная сессия сохранила доступ.
-- **Блокеры:** приёмка ограничена loopback-профилем. Wire, зависимости и SDK pins сохранены. Native Windows runtime не проверялся.
-- **Следующий шаг:** связать production issuer publication authority с доверенным durable metadata provider и проверить long-lived session termination.
+- **Задача:** подключить доверенный источник issuer metadata и проверить завершение активной пользовательской сессии после durable revoke.
+- **Результат:** gateway получает наблюдения из защищённых файлов issuer и сохраняет принятые revision, время наблюдения и историю retirement в SQLite checkpoint. После рестарта он отклоняет откат и исчезновение retirement. `deployment.OpenIssuerPublicationSources` привязывает одну authority к публикации и filtered GET. Checkpoint сохраняет историю, а lease приходит из свежего наблюдения issuer. См. [настройку источника](../internal/deployment/issuer-metadata.md).
+- **Незавершённое:** issuer должен публиковать реальные метаданные своего хранилища. Сетевой адаптер источника, issuer key management, общий production launcher, пользовательские browser SSE/WS и сквозное завершение через reverse QUIC остаются.
+- **Проверки:** gateway full runner прошёл 18 проверок. Windows build и test compile затронутых пакетов прошли. SDK mTLS POST и filtered GET используют durable metadata provider в интеграции. Реальная HTTP/2 SSE-проверка подтверждает остановку отозванной подписанной сессии и работу соседнего потока. Транспорт получателя в этом тесте контролируемый.
+- **Блокеры:** production требует отдельно защищённых каталога handoff и checkpoint DB и независимо закреплённых epoch/revision floor. Wire, зависимости и SDK pins сохранены.
+- **Следующий шаг:** связать browser session binding и native transport lifetime с отзывами в сквозном профиле.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса, поверх `97205fe` | Managed delegation JWKS и mTLS issuer publication | `v0.0.0-20261213094659-06f7c54fa6c6` |
+| Gateway | Коммит с этой редакцией статуса, поверх `8d33ad4` | Durable issuer metadata и отзыв активного signed SSE | `v0.0.0-20261213094659-06f7c54fa6c6` |
 | SDK | `be805e1` | Ревизия SDK в checkout, исходники без изменений в текущей задаче | — |
 | Service template | `23e0429` | Lifecycle managed issuer для `/protected` | `v0.0.0-20261221104404-be805e170f9e` |
 
@@ -89,6 +89,7 @@ SDK и template хранятся в отдельных репозиториях.
 | CLI mixed delivery: gateway full runner | PASS: 18 проверок в повторном прогоне | Первый прогон остановился на `unexpected EOF` в HTTP/1 SSE race test. Три целевых race-повтора прошли. |
 | CLI protected route и обе регрессии | PASS: три Linux CLI E2E, 18 проверок gateway, template race/vet, Windows cross-compile | Отдельные access и delegation JWT keys. Штатные 120s recovery barriers, SQLite user snapshots и recipient replay commits. Отказ по audience/actor/roles, несовпадению claims/headers и при отсутствии credentials. Сквозная публикация отзыва и ротация не выполнялись. |
 | CLI issuer lifecycle | PASS: Linux E2E `--managed-jwks` и `--revocations`, gateway full, template race/vet, Windows cross-compile | Gateway в коммите с этой редакцией статуса и template `23e0429`. Реальная HTTPS-ротация delegation keys и mTLS публикация с durable receipt. Отзыв сохраняется после перезапуска обоих процессов со штатным recovery. Проверка ограничена loopback и короткими HTTP-обменами. |
+| Durable issuer metadata и отзыв активного SSE | PASS: gateway full (18), Windows build/test compile | Gateway в коммите с этой редакцией статуса. SQLite checkpoint отвергает откат revision и потерю retirement после повторного открытия. SDK mTLS публикация закрывает отозванный подписанный HTTP/2 SSE-поток на gateway. Соседний поток остаётся доступен, повторного dispatch нет. Получатель в SSE-тесте контролируемый. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.

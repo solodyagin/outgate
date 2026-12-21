@@ -108,6 +108,9 @@ renewable stream authorization, FD limits and full launch-profile inventory rema
 с explicit JWKS CA startup input и owned SDK Run/Shutdown; полный launcher
 и остальные authority остаются отдельной работой.
 
+[Issuer metadata handoff](issuer-metadata.md) подключает защищённые локальные
+наблюдения и durable SQLite checkpoint к POST отзывов и filtered user GET.
+Источник открывается и передаётся в gateway runtime отдельным typed bootstrap.
 
 ## План служебных слушателей
 
