@@ -29,6 +29,9 @@ func run(args []string) error {
 	case "provision-demo":
 		artifact := flags.String("service-binary", "", "actual built service executable to bind into the grant")
 		caller := flags.String("caller-binary", "", "built caller executable, enables the mixed loopback profile")
+		issuer := flags.String("jwt-issuer", "", "exact issuer for the protected loopback profile")
+		accessKey := flags.String("jwt-access-key", "", "PEM access-token public key")
+		delegationKey := flags.String("jwt-delegation-key", "", "PEM delegation public key")
 		directory := flags.String("dir", "", "new private installation directory")
 		https := flags.String("https", "127.0.0.1:18443", "loopback public HTTPS")
 		quic := flags.String("quic", "127.0.0.1:17171", "loopback QUIC")
@@ -37,7 +40,12 @@ func run(args []string) error {
 			return deployment.ErrMilestone
 		}
 		provision := deployment.ProvisionMilestone
-		if *caller != "" {
+		if *issuer != "" || *accessKey != "" || *delegationKey != "" {
+			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {
+				return deployment.ProvisionProtectedMilestone(ctx, dir, public, quic, signed, service, *caller,
+					deployment.MilestoneJWTFiles{Issuer: *issuer, AccessKey: *accessKey, DelegationKey: *delegationKey})
+			}
+		} else if *caller != "" {
 			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {
 				return deployment.ProvisionMixedMilestone(ctx, dir, public, quic, signed, service, *caller)
 			}
@@ -45,7 +53,7 @@ func run(args []string) error {
 		if err := provision(ctx, *directory, *https, *quic, *service, *artifact); err != nil {
 			return err
 		}
-		fmt.Fprintln(os.Stderr, "outgate: isolated milestone provisioned; credentials expire after 45 minutes")
+		fmt.Fprintln(os.Stderr, "outgate: isolated milestone provisioned")
 		return nil
 	case "serve-milestone":
 		config := flags.String("config", "", "gateway installation JSON")

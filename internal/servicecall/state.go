@@ -36,6 +36,9 @@ type StateConfig struct {
 	// issuer/session/jti revocation freshness and returns its security deadline.
 	// Nil permits background calls only, even if a JWT verifier is configured.
 	CheckUser func(context.Context, delegation.Identity) (time.Time, error)
+	// CheckStoredUser uses this owned control store's filtered user revocations.
+	// It is mutually exclusive with an independent CheckUser source.
+	CheckStoredUser bool
 }
 
 type callerBucket struct {
@@ -57,6 +60,18 @@ type stateAdmission struct {
 func BindStateAdmission(config Config, state StateConfig) (Config, error) {
 	if state.Store == nil || state.Keys == nil || len(state.Callers) == 0 || len(state.Callers) > 256 || config.Authenticate != nil || config.Authorize != nil || config.Revalidate != nil || config.RenewSecurity != nil || config.Resolve == nil {
 		return Config{}, ErrConfig
+	}
+	if state.CheckStoredUser {
+		if state.CheckUser != nil {
+			return Config{}, ErrConfig
+		}
+		state.CheckUser = func(ctx context.Context, id delegation.Identity) (time.Time, error) {
+			until, err := state.Store.CheckDelegatedUser(ctx, id)
+			if errors.Is(err, controlstate.ErrDenied) {
+				return time.Time{}, ErrForbidden
+			}
+			return until, err
+		}
 	}
 	admission := &stateAdmission{config: state, callers: make(map[string]*callerBucket, len(state.Callers))}
 	now := time.Now()

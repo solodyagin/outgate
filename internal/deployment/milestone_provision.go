@@ -1,6 +1,7 @@
 package deployment
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -31,14 +32,21 @@ import (
 // never overwrites a directory or repairs/restores existing state. Test CA keys
 // live only during issuance. Grant secrets are written once, never printed.
 func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath string) (failure error) {
-	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, "")
+	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, "", nil)
 }
 
 func ProvisionMixedMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string) error {
 	if callerArtifact == "" {
 		return ErrMilestone
 	}
-	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact)
+	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact, nil)
+}
+
+func ProvisionProtectedMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string, jwt MilestoneJWTFiles) error {
+	if callerArtifact == "" || jwt.Issuer == "" || jwt.AccessKey == "" || jwt.DelegationKey == "" {
+		return ErrMilestone
+	}
+	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact, &jwt)
 }
 
 func milestoneArtifact(path string) (string, error) {
@@ -60,7 +68,7 @@ func milestoneArtifact(path string) (string, error) {
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string) (failure error) {
+func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string, jwt *MilestoneJWTFiles) (failure error) {
 	if ctx == nil || ctx.Err() != nil || directory == "" {
 		return ErrMilestone
 	}
@@ -78,6 +86,21 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		if err != nil {
 			return err
 		}
+	}
+	var accessKey []byte
+	if jwt != nil {
+		c.Profile = protectedMilestoneProfile
+		until = time.Now().UTC().Truncate(time.Second).Add(5 * time.Minute)
+		c.ValidUntil = until
+		accessKey, err = readMilestoneJWTKey(jwt.AccessKey)
+		if err != nil {
+			return err
+		}
+		delegationKey, err := readMilestoneJWTKey(jwt.DelegationKey)
+		if err != nil || bytes.Equal(accessKey, delegationKey) {
+			return ErrMilestone
+		}
+		c.JWT = &milestoneJWT{Issuer: jwt.Issuer, DelegationKey: delegationKey}
 	}
 	if _, err = rand.Read(c.ControlEpoch[:]); err != nil {
 		return ErrMilestone
@@ -227,7 +250,7 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	if err != nil {
 		return err
 	}
-	grant, err := store.IssueGrant(ctx, ch, controlstate.GrantBinding{ServiceID: "demo", InstanceID: "demo-1", Version: "1.0.0", Paths: []string{"/hello"}, PathMode: "preserve", SPKI: hex.EncodeToString(spki[:]), ArtifactDigest: artifactDigest, ExpiresAt: until, CredentialGeneration: 1})
+	grant, err := store.IssueGrant(ctx, ch, controlstate.GrantBinding{ServiceID: "demo", InstanceID: "demo-1", Version: "1.0.0", Paths: c.paths(), PathMode: "preserve", SPKI: hex.EncodeToString(spki[:]), ArtifactDigest: artifactDigest, ExpiresAt: until, CredentialGeneration: 1})
 	if err != nil {
 		return err
 	}
@@ -248,6 +271,9 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 			return err
 		}
 		access.Policies = []controlstate.AccessPolicy{{Caller: "caller", Target: "demo", Paths: []string{"/hello"}, Methods: []string{"GET"}, AllowBackground: true}}
+	}
+	if c.JWT != nil {
+		access.Policies = append(access.Policies, controlstate.AccessPolicy{Caller: "caller", Target: "demo", Paths: []string{"/protected"}, Methods: []string{"GET"}, AllowUserContext: true})
 	}
 	ch, err = change()
 	if err != nil {
@@ -291,7 +317,7 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		return err
 	}
 	caps := v1.BaselineCapabilities()
-	registration := v1.Register{Type: "register", ProtocolVersion: 1, ProtocolMinor: 1, Capabilities: caps, RequiredCapabilities: caps, ServiceID: "demo", InstanceID: "demo-1", Version: "1.0.0", Paths: []string{"/hello"}, PathMode: "preserve", MaxConcurrentRequests: 16, ReadinessCheckConfigured: true}
+	registration := v1.Register{Type: "register", ProtocolVersion: 1, ProtocolMinor: 1, Capabilities: caps, RequiredCapabilities: caps, ServiceID: "demo", InstanceID: "demo-1", Version: "1.0.0", Paths: c.paths(), PathMode: "preserve", MaxConcurrentRequests: 16, ReadinessCheckConfigured: true}
 	serviceConfig := map[string]any{"profile": c.Profile, "artifact_digest": artifactDigest, "address": quic, "revocation_endpoint": "https://" + serviceHTTPS + "/outgate/revocations", "server_name": hostMilestone(quic), "trust_domain": "outgate.test", "registration": registration, "grant_id": grant.Record.GrantID, "valid_until": until, "revocation_epoch": serviceEpoch}
 	if callerLeaf != nil {
 		recipientReplay := replay.SQLiteConfig{Path: filepath.Join(root, "service-replay.db"), Namespace: "outgate:recipient:demo", Capacity: 2000, CallerCapacity: 1000, AdmittedRPS: 2, AdmittedBurst: 8}
@@ -306,6 +332,14 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 			"gateway_spki": gatewaySPKI, "gateway_serial": gatewayLeaf.SerialNumber.Text(16),
 			"caller_grant_id": callerGrantID, "replay_epoch": recipientReplay.Epoch,
 		}
+	}
+	if c.JWT != nil {
+		if err = revocation.InitializeSQLite(ctx, revocation.SQLiteConfig{
+			Path: filepath.Join(root, "service-users.db"), ServiceID: "demo", Epoch: serviceEpoch, Capacity: 128, MaxBatch: 128,
+		}); err != nil {
+			return err
+		}
+		serviceConfig["jwt"] = map[string]any{"issuer": c.JWT.Issuer, "access_key": accessKey, "delegation_key": c.JWT.DelegationKey}
 	}
 	if err = document("service.json", serviceConfig); err != nil {
 		return err

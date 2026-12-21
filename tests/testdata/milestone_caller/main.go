@@ -17,17 +17,31 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "keys" {
+		if err := writeTestKeys(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 5 {
+		if err := exercise(os.Args[1], os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 3 {
 		fmt.Fprintln(os.Stderr, "expected installation and service HTTPS authority")
 		os.Exit(1)
 	}
-	if err := exercise(os.Args[1], os.Args[2]); err != nil {
+	if err := exercise(os.Args[1], os.Args[2], "", ""); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func exercise(root, authority string) error {
+func exercise(root, authority, public, keys string) error {
 	pair, err := tls.LoadX509KeyPair(filepath.Join(root, "caller.pem"), filepath.Join(root, "caller-key.pem"))
 	if err != nil {
 		return fmt.Errorf("load caller certificate")
@@ -63,15 +77,15 @@ func exercise(root, authority string) error {
 		{"x-outgate-context-headers", "[]"}, {"x-outgate-hop-limit", "8"},
 		{"x-outgate-deployment-grant-id", string(grant)},
 	}
-	sign := func(method string) (httpsig.Headers, error) {
-		return signer.Sign(httpsig.Request{Method: method, Scheme: "https", Authority: authority, RawURI: "/hello", Headers: headers}, "caller-1", key, time.Now())
+	sign := func(method, path string, fields []v1.Header) (httpsig.Headers, error) {
+		return signer.Sign(httpsig.Request{Method: method, Scheme: "https", Authority: authority, RawURI: path, Headers: fields}, "caller-1", key, time.Now())
 	}
-	send := func(method string, signature httpsig.Headers, want int) error {
-		req, err := http.NewRequest(method, "https://"+authority+"/hello", nil)
+	send := func(method, path string, fields []v1.Header, signature httpsig.Headers, want int, wantBody string) error {
+		req, err := http.NewRequest(method, "https://"+authority+path, nil)
 		if err != nil {
 			return fmt.Errorf("create signed call")
 		}
-		for _, header := range headers {
+		for _, header := range fields {
 			req.Header.Set(header[0], header[1])
 		}
 		if signature.Signature != "" {
@@ -84,27 +98,67 @@ func exercise(root, authority string) error {
 		}
 		defer resp.Body.Close()
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if err != nil || resp.StatusCode != want || (want == http.StatusOK && string(body) != "Hello from Outgate service!\n") {
-			return fmt.Errorf("%s returned %d, want %d with expected response", method, resp.StatusCode, want)
+		if err != nil || resp.StatusCode != want || (want == http.StatusOK && string(body) != wantBody) {
+			return fmt.Errorf("%s %s returned %d, want %d with expected response", method, path, resp.StatusCode, want)
 		}
 		return nil
 	}
-	get, err := sign(http.MethodGet)
+	get, err := sign(http.MethodGet, "/hello", headers)
 	if err != nil {
 		return err
 	}
-	if err = send(http.MethodGet, get, http.StatusOK); err != nil {
+	if err = send(http.MethodGet, "/hello", headers, get, http.StatusOK, "Hello from Outgate service!\n"); err != nil {
 		return err
 	}
-	if err = send(http.MethodGet, get, http.StatusUnauthorized); err != nil {
+	if err = send(http.MethodGet, "/hello", headers, get, http.StatusUnauthorized, ""); err != nil {
 		return err
 	}
-	if err = send(http.MethodGet, httpsig.Headers{}, http.StatusUnauthorized); err != nil {
+	if err = send(http.MethodGet, "/hello", headers, httpsig.Headers{}, http.StatusUnauthorized, ""); err != nil {
 		return err
 	}
-	post, err := sign(http.MethodPost)
+	post, err := sign(http.MethodPost, "/hello", headers)
 	if err != nil {
 		return err
 	}
-	return send(http.MethodPost, post, http.StatusForbidden)
+	if err := send(http.MethodPost, "/hello", headers, post, http.StatusForbidden, ""); err != nil || public == "" {
+		return err
+	}
+	if err := checkBrowser(public, roots, keys); err != nil {
+		return err
+	}
+	bg, err := sign(http.MethodGet, "/protected", headers)
+	if err != nil {
+		return err
+	}
+	if err := send(http.MethodGet, "/protected", headers, bg, http.StatusForbidden, ""); err != nil {
+		return err
+	}
+	for _, test := range []struct {
+		aud, actor, role, headerRole string
+		status                       int
+	}{
+		{"demo", "caller", "reader", "reader", http.StatusOK},
+		{"demo", "caller", "guest", "guest", http.StatusForbidden},
+		{"other", "caller", "reader", "reader", http.StatusUnauthorized},
+		{"demo", "other", "reader", "reader", http.StatusUnauthorized},
+		{"demo", "caller", "guest", "reader", http.StatusUnauthorized},
+	} {
+		// Respect the profile's two signed requests per second.
+		time.Sleep(500 * time.Millisecond)
+		assertion, err := signedFixture(keys, "delegation", test.aud, test.actor, test.role)
+		if err != nil {
+			return err
+		}
+		fields := append([]v1.Header(nil), headers...)
+		fields[2][1] = "[\"x-user-id\",\"x-user-roles\"]"
+		fields = append(fields, v1.Header{"x-user-id", "demo-user"}, v1.Header{"x-user-roles", fmt.Sprintf("[%q]", test.headerRole)}, v1.Header{"x-outgate-user-assertion", assertion})
+		sig, err := sign(http.MethodGet, "/protected", fields)
+		if err != nil {
+			return err
+		}
+		if err := send(http.MethodGet, "/protected", fields, sig, test.status, "protected route\n"); err != nil {
+			return err
+		}
+	}
+	return nil
 }

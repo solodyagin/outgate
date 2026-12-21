@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/solodyagin/outgate-sdk/delegation"
 )
 
 const issuerA = "https://issuer-a.example"
@@ -43,6 +45,29 @@ func userSnapshot(t *testing.T, s *Store, service string, after *uint64) UserRev
 	snap, err := s.UserRevocations(t.Context(), UserRevocationQuery{ServiceID: service, After: after, Epoch: s.config.Epoch})
 	must(t, err)
 	return snap
+}
+
+func TestCheckDelegatedUserUsesCurrentIssuerAndRecipientRevocations(t *testing.T) {
+	s := fixture(t, userConfig(t))
+	id := delegation.Identity{Issuer: issuerA, Target: "a", SessionID: "sid", TokenID: "jti", KeyID: "key", ExpiresAt: time.Now().Add(time.Minute)}
+	_, err := s.RevokeUser(t.Context(), userChange(t, 1, "publisher-b"), userItem("sid", issuerB, id.SessionID))
+	must(t, err)
+	if until, err := s.CheckDelegatedUser(t.Context(), id); err != nil || !time.Now().Before(until) || until.After(id.ExpiresAt) {
+		t.Fatal("foreign issuer blocked a current identity", err)
+	}
+	_, err = s.RevokeUser(t.Context(), userChange(t, 2, "publisher-a"), userItem("jti", issuerA, id.TokenID))
+	must(t, err)
+	if _, err := s.CheckDelegatedUser(t.Context(), id); !errors.Is(err, ErrDenied) {
+		t.Fatal("recipient token revocation was ignored", err)
+	}
+	id.Target = "both"
+	if _, err := s.CheckDelegatedUser(t.Context(), id); err != nil {
+		t.Fatal("token revocation crossed audience boundary", err)
+	}
+	id.Target = "b"
+	if _, err := s.CheckDelegatedUser(t.Context(), id); !errors.Is(err, ErrDenied) {
+		t.Fatal("unconfigured issuer passed the recipient fence", err)
+	}
 }
 
 func TestUserRevocationFullDeltaHeartbeatFilteringAndRestart(t *testing.T) {

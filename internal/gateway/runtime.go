@@ -145,7 +145,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	outgoing := &outgoingPublicationSource{
 		keys: config.State.Keys, health: config.Tunnel.AdditionalSecurity,
 		authorities: slices.Clone(s.AllowedAuthorities), callers: maps.Clone(config.State.Callers),
-		delegated: config.State.CheckUser != nil && (s.Issuer != nil || s.ManagedIssuer != nil),
+		delegated: (config.State.CheckUser != nil || config.State.CheckStoredUser) && (s.Issuer != nil || s.ManagedIssuer != nil),
 	}
 	if !outgoing.validPublications(ctx, config.OutgoingPublications, config.Tunnel.Control.Epoch, config.Tunnel.Replay.Epoch) {
 		return nil, ErrOutgoingPublication

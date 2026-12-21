@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"time"
+
+	"github.com/solodyagin/outgate-sdk/delegation"
 )
 
 // UserRevocationConfig is trusted installation configuration, not network input.
@@ -56,6 +58,36 @@ CREATE TABLE user_revocations(kind TEXT NOT NULL CHECK(kind IN ('sid','jti','iss
 CREATE INDEX user_revocations_expiry ON user_revocations(expires_sec);
 CREATE INDEX user_revocations_issuer ON user_revocations(issuer,kind,value);
 `
+
+// CheckDelegatedUser applies the current issuer-scoped revocations to an
+// independently verified delegation assertion at the gateway.
+func (s *Store) CheckDelegatedUser(ctx context.Context, id delegation.Identity) (time.Time, error) {
+	cfg := s.config.UserRevocations
+	if cfg == nil || !slices.Contains(cfg.Recipients[id.Target], id.Issuer) {
+		return time.Time{}, ErrDenied
+	}
+	snapshot, err := s.UserRevocations(ctx, UserRevocationQuery{ServiceID: id.Target, Epoch: s.config.Epoch})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if snapshot.RequiresFull {
+		return time.Time{}, ErrUnavailable
+	}
+	for _, entry := range snapshot.Items {
+		if entry.Issuer == id.Issuer && (entry.Kind == "sid" && entry.Value == id.SessionID ||
+			entry.Kind == "jti" && entry.Value == id.TokenID || entry.Kind == "issuer_key" && entry.Value == id.KeyID) {
+			return time.Time{}, ErrDenied
+		}
+	}
+	until := snapshot.ValidUntil
+	if id.ExpiresAt.Before(until) {
+		until = id.ExpiresAt
+	}
+	if ctx.Err() != nil || !time.Now().Before(until) {
+		return time.Time{}, ErrUnavailable
+	}
+	return until, nil
+}
 
 func normalizeUserRevocations(c Config) (Config, error) {
 	if c.UserRevocations == nil {

@@ -151,9 +151,44 @@ namespace с его 120s recovery barrier. Оба окна recovery идут п�
 
 Политика получателя и ключи этого loopback-профиля закреплены при установке
 на 45 минут. Получатель проверяет отзывы через mTLS feed. Динамические
-изменения политики, ротация ключей, JWT/user context и long-lived streaming
-остаются отдельными этапами. Новый профиль создаётся явным provisioning
-в новом каталоге.
+изменения политики, ротация ключей и long-lived streaming остаются
+отдельными этапами. JWT включается явным provisioning защищённого профиля.
+
+## Защищённый маршрут
+
+`protected-http-milestone-v1` добавляет к смешанному профилю `GET /protected`.
+Для новой установки передайте `-caller-binary` и все три параметра JWT:
+
+```bash
+./gateway provision-demo -dir "$OUTGATE_RUN" -service-binary ./service \
+  -caller-binary ./caller -jwt-issuer https://issuer.example \
+  -jwt-access-key ./access-public.pem -jwt-delegation-key ./delegation-public.pem
+```
+
+Файлы содержат разные RSA public keys в формате PKIX PEM `PUBLIC KEY`.
+Профиль фиксирует ключи и точный HTTPS issuer на срок установки до пяти
+минут. Для внешнего вызова сервис принимает `Authorization: Bearer …` с
+`typ=at+jwt`, `alg=RS256`, `kid=access-1`, единственной `aud=demo`,
+`client_id=browser` и claims `sub`, `sid`, `jti`, `roles`, `iat`, `exp`.
+Сервис проверяет токен и отзывы, устанавливает SDK user context и требует
+роль `reader`. Подставленные HTTP-заголовки пользователя прав не дают.
+
+Для `caller → demo` gateway и получатель независимо проверяют стандартное
+Outgate delegation JWT с `kid=delegation-1`, `aud=demo` и `act.sub=caller`.
+Политика защищённого маршрута требует делегирования. Получатель применяет
+ту же проверку роли после signed delivery admission и durable replay commit.
+Проверки `sid`, `jti` и key ID используют SQLite gateway и отдельный
+recipient user store с фильтрованной синхронизацией по mTLS. При потере
+свежести user snapshot защищённый маршрут закрывается.
+
+```bash
+python3 -B tests/milestone_e2e.py --protected --template ../outgate-service-template
+```
+
+Скрипт создаёт ключи внешнего тестового issuer в отдельном временном каталоге.
+Профиль ограничен loopback и короткими HTTP-обменами. Приём событий от
+внешнего issuer, обновление JWKS, ротация и восстановление после перезапуска
+проверяются отдельными сценариями.
 
 Gateway использует SDK pin из своего go.mod; template — pin из своего go.mod.
 Они проверяются совместно как опубликованные зависимости, без подмены соседним

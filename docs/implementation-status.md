@@ -4,24 +4,22 @@
 
 ## Точка продолжения
 
-- **Задача:** подключить общий public/signed handler к ограниченному CLI deployment с реальными grant, policy, key, session и SQLite replay.
-- **Результат:** явный `mixed-http-milestone-v1` выдаёт отдельному mTLS caller grant ID и caller key, сохраняет durable background permission `caller → demo` для `GET /hello` и создаёт независимый recipient replay namespace. Template связывает общий SDK handler с живой регистрацией, закреплёнными SPKI/serial gateway, ограниченной локальной политикой и действующей mTLS-синхронизацией отзывов. Public и signed используют lease до 5s. Существующий public-only installation schema продолжает обслуживаться. См. [стенд](public-http-milestone.md).
-- **Незавершённое:** общий production launcher, JWT/user authority, обновляемые recipient policy/key/session authorities, сквозные сценарии отзывов, rotation и restart. Текущий mixed profile работает на loopback с политикой установки и ограниченным сроком действия. Public strip, trailers, Upgrade/SSE/WS, Admin/WSS/PostgreSQL остаются.
-- **Проверки:** Linux CLI E2E прошли для public-only и mixed со штатными 120s recovery barriers. Mixed E2E подтвердил публичный и подписанный ответ одного handler, одну durable recipient nonce запись и отказы при повторе nonce, неполной подписи, запрещённом методе и отсутствии recipient replay. Для template прошли race/vet, module verify и Linux/Windows SBOM. Cross-compile обоих модулей и затронутых тестовых пакетов прошёл. Первый полный gateway runner остановился на `TestRenewableSignedSSEOutlivesAdmission/HTTP1` с `unexpected EOF`. Три целевых повтора и повторный full runner прошли, причина первого сбоя не установлена.
-- **Блокеры:** для production остаются динамическая политика и ключи, полный launcher и платформенная приёмка. Wire-контракт, зависимости и опубликованные SDK pins сохраняются. Native Windows runtime не проверялся.
-- **Следующий шаг:** связать JWT/user authority с protected routes, затем проверить отзыв, ротацию и restart в сквозном профиле.
+- **Задача:** зафиксировать защищённый CLI-профиль с JWT и пользовательским контекстом.
+- **Результат:** смешанный стенд зафиксирован в gateway `25a0cea` и service-template `c3ca2a3`. Отдельный `protected-http-milestone-v1` публикует `GET /protected`. Внешний access JWT проверяется сервисом с отдельным RSA ключом, delegation JWT независимо проверяют gateway и получатель. Приложение использует проверенный SDK user context и требует роль `reader`. Gateway проверяет SQLite user revocations при signed admission. Template проверяет отфильтрованный mTLS snapshot в собственной SQLite. См. [стенд](public-http-milestone.md).
+- **Незавершённое:** профиль использует два public keys оператора на срок установки до 5 минут. Публикация отзывов от внешнего issuer, динамические JWKS и policy, проверка rotation/restart, long-lived user sessions и общий production launcher остаются.
+- **Проверки:** Linux CLI E2E прошли для protected, mixed и public-only со штатными 120s recovery barriers и штатной остановкой обоих процессов. Protected E2E проверил два пути JWT, отказ без токена и роли, неверные audience/actor и расхождение claims/headers. Gateway full runner прошёл 18 проверок. Template race/vet, module verify, Linux/Windows SBOM и govulncheck прошли. Windows build и test compile затронутых пакетов прошли. Перед итоговым E2E скорректированы общий лимит listener с учётом двух revocation pollers и порядок остановки источников после QUIC drain.
+- **Блокеры:** loopback и фиксированный trust snapshot ограничивают область приёмки. Wire и SDK pins сохранены. Native Windows runtime не проверялся.
+- **Следующий шаг:** подключить управляемый issuer lifecycle и публикацию отзывов для сквозной проверки отзыва, ротации и перезапуска.
 
 ## Срез исходников
 
-| Компонент | Проверенная ревизия | Последний коммит | Закреплённый SDK |
+| Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | `1bf95797c56ec8e9292d279d11b7594cdaef36bc` | 2026-12-18, HTTPS discovery и публичная доставка | `v0.0.0-20261213094659-06f7c54fa6c6` |
-| SDK | `896f1e4d5d8b5b9afbe6c13e209fef9d181a1f6f` | 2026-12-17, актуальный допуск исходящего HTTPS | — |
-| Service template | `c424a82b9ad241b35caf587f396111dd7897776e` | 2026-12-17, снимки допуска исходящего HTTPS | `v0.0.0-20261217191611-896f1e4d5d8b` |
+| Gateway | Коммит с этой редакцией статуса, поверх `25a0cea` | Protected profile и durable user admission | `v0.0.0-20261213094659-06f7c54fa6c6` |
+| SDK | `be805e1` | Ревизия SDK в checkout, исходники без изменений в текущей задаче | — |
+| Service template | `c246b16` | Access JWT, SDK user context и role check для `/protected` | `v0.0.0-20261221104404-be805e170f9e` |
 
-Ревизии относятся к исходному коду до добавления этого документа. SDK и template — отдельные repositories: [SDK](https://github.com/solodyagin/outgate-sdk), [template](https://github.com/solodyagin/outgate-service-template). Их текущий checkout не заменяет закреплённую зависимость gateway. Проверки каждого модуля выполнялись без local replace, с `GOWORK=off`.
-
-В локальной истории 87 коммитов gateway, 70 SDK и 24 template; в этих checkout нет tags. Количество коммитов не используется для вычисления готовности. Наличие опубликованных releases и результаты удалённого CI при этой оценке не проверялись.
+SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
 ## Оценка готовности
 
@@ -68,7 +66,7 @@
 
 ## Проверки и доказательства
 
-Локальное окружение: Linux amd64, Go 1.27.5. Результаты ниже относятся к ревизиям из таблицы, а не к будущим изменениям. Это functional/interoperability проверки существующей реализации; production acceptance ими не заменяется.
+Локальное окружение: Linux amd64, Go 1.27.5. Исторические результаты относятся к указанным ревизиям и профилям. Production acceptance выполняется отдельно.
 
 | Проверка | Результат 2026-12-21 | Граница доказательства |
 | --- | --- | --- |
@@ -89,13 +87,14 @@
 | Общий incoming handler: новый template SDK pin | PASS: Linux/Windows compiled SBOM, module integrity, govulncheck (`No vulnerabilities found`) | SDK `v0.0.0-20261221104404-be805e170f9e` скачан из опубликованного revision без replace; MIT notice совпадает. Дополнительно PASS: template race/vet/Windows build + app test compile и повторный two-process public-only CLI E2E с реальным 120s barrier. |
 | CLI mixed delivery и public-only regression | PASS: Linux E2E со штатными 120s recovery barriers | Рабочие деревья gateway поверх `42d8a4f` и template поверх `6165696`. Пины SDK соответственно `v0.0.0-20261213094659-06f7c54fa6c6` и `v0.0.0-20261221104404-be805e170f9e`. Отдельный mTLS caller через gateway и reverse HTTP/3 получает ответ общего handler, тест подтверждает commit nonce в recipient DB. |
 | CLI mixed delivery: gateway full runner | PASS: 18 проверок в повторном прогоне | Первый прогон остановился на `unexpected EOF` в HTTP/1 SSE race test. Три целевых race-повтора прошли. |
+| CLI protected route и обе регрессии | PASS: три Linux CLI E2E, 18 проверок gateway, template race/vet, Windows cross-compile | Отдельные access и delegation JWT keys. Штатные 120s recovery barriers, SQLite user snapshots и recipient replay commits. Отказ по audience/actor/roles, несовпадению claims/headers и при отсутствии credentials. Сквозная публикация отзыва и ротация не выполнялись. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.
 
 ## Критический путь и критерии следующего milestone
 
-1. **Воспроизводимый запуск QUIC + SQLite + обычный HTTP.** Loopback-стенд проверен для public HTTPS и signed background delivery до одного SDK handler. Следующий объём включает JWT/user authority, обновление ключей и политики и полный launcher. Воспроизвести отзыв, ротацию и перезапуск с durable state и зафиксировать проверенные SDK pins и границы профиля.
+1. **Воспроизводимый запуск QUIC + SQLite + обычный HTTP.** Loopback-профили связывают public HTTPS и signed delivery с одним SDK handler и включают JWT для `/protected`. Следующий объём включает актуализацию issuer keys и policy, публикацию отзывов и полный launcher. Воспроизвести отзыв, ротацию и перезапуск с durable state.
 2. **Завершить QUIC-функциональность и WSS.** Доказать WebSocket совместимость обычных handlers, bounded streaming/cancel/flow control и изоляцию каналов. Пройти одинаковые сценарии QUIC-only, WSS-only и mixed, где это требуется.
 3. **Собрать control plane.** Runtime Admin API с RBAC/revision/idempotency/publication/audit, затем BFF/Web с редактором прав. Проверить реальные endpoints против OpenAPI, включая отказ и сбои транзакций.
 4. **Закрыть второй backend и эксплуатацию.** PostgreSQL, migration/backup/restore, наблюдаемость, resource limits и общий стенд. Выполнить native Linux/Windows suites и нагрузочные цели.

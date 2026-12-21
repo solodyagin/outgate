@@ -22,7 +22,9 @@ import urllib.request
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--template", type=Path)
-    parser.add_argument("--mixed", action="store_true")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--mixed", action="store_true")
+    profiles.add_argument("--protected", action="store_true")
     args = parser.parse_args()
     gateway = Path(__file__).resolve().parents[1]
     template = (args.template or gateway.parent / "outgate-service-template").resolve()
@@ -34,7 +36,7 @@ def main():
         gateway_bin, service_bin = work / ("outgate"+suffix), work / ("service"+suffix)
         for root, command, output in [(gateway, "./cmd/outgate", gateway_bin), (template, "./cmd/service", service_bin)]:
             subprocess.run(["go", "build", "-o", str(output), command], cwd=root, env=env, check=True)
-        if args.mixed:
+        if args.mixed or args.protected:
             caller_bin = work / ("caller"+suffix)
             subprocess.run(["go", "build", "-o", str(caller_bin), "./tests/testdata/milestone_caller"], cwd=gateway, env=env, check=True)
         sockets = [socket.socket() for _ in range(3)]
@@ -45,8 +47,14 @@ def main():
             sock.close()
         installation = work / "installation"
         provision = [str(gateway_bin), "provision-demo", "-service-binary", str(service_bin), "-dir", str(installation), "-https", public, "-quic", quic, "-service-https", service]
-        if args.mixed:
+        if args.mixed or args.protected:
             provision += ["-caller-binary", str(caller_bin)]
+        if args.protected:
+            keys = work / "issuer"
+            keys.mkdir(mode=0o700)
+            subprocess.run([str(caller_bin), "keys", str(keys)], check=True)
+            provision += ["-jwt-issuer", "https://issuer.outgate.test", "-jwt-access-key", str(keys / "access.pem"),
+                          "-jwt-delegation-key", str(keys / "delegation.pem")]
         subprocess.run(provision, check=True, capture_output=True)
         assert subprocess.run(provision, capture_output=True).returncode != 0, "provision overwrote installation"
         for binary in (gateway_bin, service_bin):
@@ -59,7 +67,7 @@ def main():
         assert invalid.returncode != 0, "invalid grant accepted"
         del secret
         recipient_replay = installation / "service-replay.db"
-        if args.mixed:
+        if args.mixed or args.protected:
             parked = recipient_replay.with_suffix(".parked")
             recipient_replay.rename(parked)
             launch = [str(service_bin), "serve-milestone", "-config", str(installation / "service.json")]
@@ -113,13 +121,17 @@ def main():
                     time.sleep(.5)
                 assert request("/unknown")[0] == 404
                 print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
-                if args.mixed:
+                if args.mixed or args.protected:
                     assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
-                    subprocess.run([str(caller_bin), str(installation), service], env=env, check=True, timeout=15)
+                    exercise = [str(caller_bin), str(installation), service]
+                    if args.protected:
+                        exercise += [public, str(keys)]
+                    subprocess.run(exercise, env=env, check=True, timeout=20)
                     replay_uri = recipient_replay.as_uri() + "?mode=ro"
                     with closing(sqlite3.connect(replay_uri, uri=True)) as db:
                         rows = db.execute("SELECT leg, caller, key_id FROM replay_nonces").fetchall()
-                    assert rows == [("outgategateway", "caller", "recipient-1")], "signed delivery did not commit exactly one recipient nonce"
+                    expected = 3 if args.protected else 1
+                    assert rows == [("outgategateway", "caller", "recipient-1")] * expected, "unexpected recipient nonce commits"
                     print("PASS mTLS caller -> signed QUIC/HTTP3 -> same handler; durable recipient nonce and refusals", flush=True)
                 processes[1].send_signal(signal.SIGTERM)
                 assert processes[1].wait(timeout=35) == 0, "service shutdown failed"

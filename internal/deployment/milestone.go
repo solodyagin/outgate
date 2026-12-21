@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -36,14 +37,22 @@ var ErrMilestone = errors.New("outgate: HTTP milestone unavailable")
 // contract. It does not accept or ignore settings from the full production YAML.
 // Only loopback listeners and one explicitly provisioned public route are served.
 type MilestoneInstallation struct {
-	Profile         string    `json:"profile"`
-	HTTPS           string    `json:"https"`
-	QUIC            string    `json:"quic"`
-	ServiceHTTPS    string    `json:"service_https"`
-	ControlEpoch    [32]byte  `json:"control_epoch"`
-	ReplayEpoch     [32]byte  `json:"replay_epoch"`
-	ValidUntil      time.Time `json:"valid_until"`
-	MinimumRevision uint64    `json:"minimum_revision"`
+	Profile         string        `json:"profile"`
+	HTTPS           string        `json:"https"`
+	QUIC            string        `json:"quic"`
+	ServiceHTTPS    string        `json:"service_https"`
+	ControlEpoch    [32]byte      `json:"control_epoch"`
+	ReplayEpoch     [32]byte      `json:"replay_epoch"`
+	ValidUntil      time.Time     `json:"valid_until"`
+	MinimumRevision uint64        `json:"minimum_revision"`
+	JWT             *milestoneJWT `json:"jwt,omitempty"`
+}
+
+func (c MilestoneInstallation) paths() []string {
+	if c.Profile == protectedMilestoneProfile {
+		return []string{"/hello", "/protected"}
+	}
+	return []string{"/hello"}
 }
 
 func loopbackAddress(address string) bool {
@@ -54,8 +63,14 @@ func loopbackAddress(address string) bool {
 }
 
 func (c MilestoneInstallation) validate() error {
-	if (c.Profile != MilestoneProfile && c.Profile != mixedMilestoneProfile) || !loopbackAddress(c.HTTPS) || !loopbackAddress(c.QUIC) || !loopbackAddress(c.ServiceHTTPS) || c.HTTPS == c.ServiceHTTPS || c.ControlEpoch == ([32]byte{}) || c.ReplayEpoch == ([32]byte{}) || c.ControlEpoch == c.ReplayEpoch || c.MinimumRevision == 0 || !time.Now().Before(c.ValidUntil) {
+	if (c.Profile != MilestoneProfile && c.Profile != mixedMilestoneProfile && c.Profile != protectedMilestoneProfile) ||
+		(c.Profile == protectedMilestoneProfile) != (c.JWT != nil) || !loopbackAddress(c.HTTPS) || !loopbackAddress(c.QUIC) || !loopbackAddress(c.ServiceHTTPS) || c.HTTPS == c.ServiceHTTPS || c.ControlEpoch == ([32]byte{}) || c.ReplayEpoch == ([32]byte{}) || c.ControlEpoch == c.ReplayEpoch || c.MinimumRevision == 0 || !time.Now().Before(c.ValidUntil) {
 		return ErrMilestone
+	}
+	if c.JWT != nil {
+		if _, err := c.JWT.verifier(c.ValidUntil); err != nil {
+			return ErrMilestone
+		}
 	}
 	return nil
 }
@@ -80,7 +95,7 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 		return c, "", ErrMilestone
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(b, &fields) != nil || len(fields) != 8 {
+	if json.Unmarshal(b, &fields) != nil {
 		return c, "", ErrMilestone
 	}
 	for _, key := range []string{"profile", "https", "quic", "service_https", "control_epoch", "replay_epoch", "valid_until", "minimum_revision"} {
@@ -94,19 +109,33 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 	if decoder.Decode(&c) != nil || c.validate() != nil {
 		return c, "", ErrMilestone
 	}
+	if c.JWT != nil {
+		var jwtFields map[string]json.RawMessage
+		if len(fields) != 9 || json.Unmarshal(fields["jwt"], &jwtFields) != nil || len(jwtFields) != 2 || jwtFields["issuer"] == nil || jwtFields["delegation_key"] == nil {
+			return c, "", ErrMilestone
+		}
+	} else if len(fields) != 8 {
+		return c, "", ErrMilestone
+	}
 	return c, root, nil
 }
 
 func milestoneState(root string, c MilestoneInstallation) (controlstate.Config, registry.Config, replay.SQLiteConfig) {
-	control := controlstate.Config{Path: filepath.Join(root, "control.db"), Epoch: c.ControlEpoch, Services: map[string][]string{"demo": {"/hello"}}, CredentialRevocations: &controlstate.CredentialRevocationConfig{Recipients: map[string][]string{"demo": {"demo", "gateway"}}, Capacity: 1024, MaxBatch: 128}}
-	routes := registry.Config{ReservedAPIPrefixes: []string{"/hello"}, Services: map[string]registry.ServiceConfig{"demo": {AllowedPaths: []string{"/hello"}, Rollout: registry.Rollout{Stable: "1.0.0"}}}}
+	control := controlstate.Config{Path: filepath.Join(root, "control.db"), Epoch: c.ControlEpoch, Services: map[string][]string{"demo": c.paths()}, CredentialRevocations: &controlstate.CredentialRevocationConfig{Recipients: map[string][]string{"demo": {"demo", "gateway"}}, Capacity: 1024, MaxBatch: 128}}
+	routes := registry.Config{ReservedAPIPrefixes: c.paths(), Services: map[string]registry.ServiceConfig{"demo": {AllowedPaths: c.paths(), Rollout: registry.Rollout{Stable: "1.0.0"}}}}
 	replayConfig := replay.SQLiteConfig{Path: filepath.Join(root, "replay.db"), Namespace: "outgate:gateway", Epoch: c.ReplayEpoch, Capacity: 2000, CallerCapacity: 1000, AdmittedRPS: 1}
-	if c.Profile == mixedMilestoneProfile {
+	if c.Profile != MilestoneProfile {
 		control.Services["caller"] = []string{"/caller"}
 		routes.Services["caller"] = registry.ServiceConfig{AllowedPaths: []string{"/caller"}, Rollout: registry.Rollout{Stable: "1.0.0"}}
 		control.CredentialRevocations.Recipients["demo"] = []string{"caller", "demo", "gateway"}
 		replayConfig.AdmittedRPS = 2
 		replayConfig.AdmittedBurst = 8
+	}
+	if c.JWT != nil {
+		control.UserRevocations = &controlstate.UserRevocationConfig{
+			Principals: map[string][]string{"operator:milestone-issuer": {c.JWT.Issuer}},
+			Recipients: map[string][]string{"demo": {c.JWT.Issuer}}, Capacity: 128, MaxBatch: 128,
+		}
 	}
 	return control, routes, replayConfig
 }
@@ -145,7 +174,7 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 	stage = "keys"
 	caller := "demo"
 	services := []string{"demo"}
-	if c.Profile == mixedMilestoneProfile {
+	if c.Profile != MilestoneProfile {
 		caller = "caller"
 		services = append(services, caller)
 	}
@@ -163,9 +192,14 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 	limits := map[string]servicecall.CallerLimit{"demo": {PerSecond: 10, Burst: 20}}
 	signedLimits := limits
 	signedRate := servicecall.GlobalRate{PerSecond: 10, Burst: 20}
-	if c.Profile == mixedMilestoneProfile {
+	if c.Profile != MilestoneProfile {
 		signedLimits = map[string]servicecall.CallerLimit{caller: {PerSecond: 2, Burst: 8}}
 		signedRate = servicecall.GlobalRate{PerSecond: 2, Burst: 8}
+	}
+	if c.JWT != nil {
+		// The listener also serves the credential and user snapshot polls.
+		// Signed admission is still bounded by the single caller's replay budget.
+		signedRate.PerSecond = 4
 	}
 	config := gateway.Config{
 		Tunnel:       quictunnel.SQLiteRuntimeConfig{Control: control, Registry: routes, Replay: replayConfig, MinimumControlRevision: c.MinimumRevision, Certificate: pair.Certificate, ClientRoots: roots, Admission: quictunnel.DurableAdmissionConfig{TrustDomain: "outgate.test", Policy: policy, Limits: quictunnel.RegistrationLimits{PerServicePerMinute: 30, PerIPPerMinute: 30, MaxConcurrent: 2, MaxTrackedIPs: 16}}},
@@ -181,6 +215,17 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 				}
 				return ring.Health(ctx)
 			}}}}
+	if c.JWT != nil {
+		config.Service.Issuer, err = c.JWT.verifier(until)
+		if err != nil {
+			return err
+		}
+		config.State.CheckStoredUser = true
+		credentials := config.Service.CredentialRevocations
+		config.Service.Revocations = &servicecall.RevocationConfig{
+			Authorize: credentials.Authorize, GlobalRate: credentials.GlobalRate, Callers: credentials.Callers, MaxActive: credentials.MaxActive,
+		}
+	}
 	stage = "runtime"
 	runtime, err := gateway.OpenSQLiteRuntime(ctx, config)
 	if err != nil {
@@ -193,9 +238,10 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 		return err
 	}
 	var activatedRoute atomic.Bool
+	paths := c.paths()
 	original := public.Handler
 	public.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/hello" || r.Method != "GET" || r.Header.Get("Upgrade") != "" {
+		if !slices.Contains(paths, r.URL.Path) || r.Method != "GET" || r.Header.Get("Upgrade") != "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -240,7 +286,12 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 				if runtime.Ready(activateCtx) != nil {
 					continue
 				}
-				err := runtime.ActivateProvisioned(activateCtx, "demo", "/hello")
+				var err error
+				for _, path := range paths {
+					if err = runtime.ActivateProvisioned(activateCtx, "demo", path); err != nil {
+						break
+					}
+				}
 				if err == nil {
 					activatedRoute.Store(true)
 					return
