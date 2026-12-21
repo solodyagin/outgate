@@ -26,6 +26,20 @@ loopback TCP/UDP порты, Go из go.mod и доступ к module cache/regi
 сборок. На Linux проверка занимает примерно 130 секунд. Native Windows runtime
 приёмку этот Linux запуск не подтверждает.
 
+Смешанный профиль проверяется тем же скриптом с `--mixed`:
+
+```bash
+python3 -B tests/milestone_e2e.py --mixed --template ../outgate-service-template
+```
+
+Скрипт собирает отдельного mTLS-клиента из `tests/testdata/milestone_caller`.
+Успешные публичный GET и подписанный background GET к `/hello` получают ответ
+одного обработчика через reverse HTTP/3. Проверка читает recipient SQLite
+и подтверждает ровно одну запись `outgategateway` для `caller`. Она также
+проверяет отказ при повторном caller nonce, неполной подписи, запрещённом
+методе и отсутствии recipient replay DB. Маркер Outgate на публичном
+слушателе отклоняется.
+
 ## Ручной запуск
 
 Из родительского каталога соседних checkout на Linux/Bash:
@@ -69,6 +83,12 @@ executable входит в grant и service installation; CLI сервиса п�
 используйте абсолютный `$env:OUTGATE_RUN` и те же команды/flags в PowerShell.
 Установите защищённые ACL родительского каталога до provisioning; POSIX mode 0700
 не заменяет Windows ACL. Это инструкция запуска, а не утверждение native приёмки.
+
+Для ручного смешанного запуска соберите дополнительный executable командой
+`GOWORK=off go build -o ../caller ./tests/testdata/milestone_caller` из checkout
+gateway и передайте `-caller-binary ./caller` при provisioning новой установки.
+Команды запуска gateway и service те же. После готовности вызовите
+`./caller "$OUTGATE_RUN" 127.0.0.1:19443` для проверки подписанного GET и отказов.
 
 ## Реальные authority и владение
 
@@ -115,6 +135,25 @@ Handlers и callbacks завершаются до закрытия borrowed stor
 PostgreSQL, reload или полного production config coverage. Неизвестные installation
 поля и неподдержанные профили отклоняются. Полный production launcher по-прежнему
 требует `CheckProductionLaunch` и отдельную приёмку; этот стенд её не заменяет.
+
+Профиль `mixed-http-milestone-v1` добавляет отдельные mTLS identity
+`caller/caller-1` и HMAC caller key. Durable policy разрешает background
+`caller → demo` для `GET` под `/hello`. Клиент получает публичный grant ID.
+Provisioner сохраняет секрет QUIC-регистрации только для получателя.
+Получатель использует закреплённые SPKI и serial gateway при QUIC admission и
+доставке, собственное состояние регистрации и отдельный recipient replay
+namespace с его 120s recovery barrier. Оба окна recovery идут параллельно при
+запуске обоих процессов. Фильтр credential feed включает caller для проверки
+его grant. Получатель проверяет route/method, текущую сессию, свой grant и
+сертификат, gateway сертификат, caller grant и recipient HMAC key в
+соответствующих ветках до вызова приложения. Signed и public HTTP exchanges
+ограничены lease до 5s.
+
+Политика получателя и ключи этого loopback-профиля закреплены при установке
+на 45 минут. Получатель проверяет отзывы через mTLS feed. Динамические
+изменения политики, ротация ключей, JWT/user context и long-lived streaming
+остаются отдельными этапами. Новый профиль создаётся явным provisioning
+в новом каталоге.
 
 Gateway использует SDK pin из своего go.mod; template — pin из своего go.mod.
 Они проверяются совместно как опубликованные зависимости, без подмены соседним

@@ -4,12 +4,12 @@
 
 ## Точка продолжения
 
-- **Задача:** объединить публичную и подписанную входящую доставку в одном handler и подключить опцию к runtime API шаблона; проверить, закоммитить и опубликовать изменения.
-- **Результат:** SDK `be805e1` добавляет явный `HandlerConfig.Public` с независимым current-authority callback и отдельным `PublicFromContext`. Signed HMAC/delegation/grant/policy/replay путь сохранён; любой признак security envelope остаётся на signed пути, без fallback при ошибке. Public tuple дополнительно сверяется SDK Client с exact registration; callback и config копируются на construction. Native lease≤5s ограничивает HTTP/3 I/O и actual cleanup. Template `6165696` закрепляет published SDK `v0.0.0-20261221104404-be805e170f9e`; NewTunnel/DeploymentAuthorities/SQLite bootstrap передают Incoming.Public, unsupported strip отклоняется до соединения. Обновлены SBOM/checksum и проверен MIT notice скачанного модуля.
-- **Незавершённое:** полноценная композиция public/signed authorities для CLI deployment (текущая CLI serve-milestone остаётся public-only), JWT/user authority для защищённых маршрутов, rotation/recovery/production config consumers. Новый public binding требует independent verified gateway/session/grant/policy/credential source; TLS handshake или наличие настроек его не заменяют. Public strip, trailers, Upgrade/SSE/WS не включены. Общий production launcher/Admin/WSS/PostgreSQL и полная приёмка остаются.
-- **Проверки:** SDK full runner PASS (11 проверок), targeted public native-expiry race test PASS; real reverse HTTP/3 mixed-handler tests проверяют public/signed dispatch, HMAC, повторный nonce, partial envelopes без fallback, policy deny, foreign tuple, detached configuration и native expiry. Providers/replay в новых mixed tests тестовые/RAM; это functional interoperability границы, не production provider acceptance. Template race/vet/module verification, Linux/Windows SBOM, Windows build/app test compile и govulncheck — PASS для опубликованного pin. Повторный two-process public-only CLI E2E со штатным 120s barrier — PASS; это regression прежнего CLI, а не приёмка mixed CLI providers.
-- **Блокеры:** wire-контракт не менялся, SDK/gateway imports и local replace не добавлялись; прежний public CLI не объявляется mixed deployment. Native Windows runtime и production providers отдельно не приняты.
-- **Следующий шаг:** связать реальные incoming public/signed grant/policy/key/session providers в deployment CLI и проверить внешнюю и межсервисную доставку до одного прикладного handler с durable recipient replay; затем JWT/user authority и сценарии отзывов/rotation/restart.
+- **Задача:** подключить общий public/signed handler к ограниченному CLI deployment с реальными grant, policy, key, session и SQLite replay.
+- **Результат:** явный `mixed-http-milestone-v1` выдаёт отдельному mTLS caller grant ID и caller key, сохраняет durable background permission `caller → demo` для `GET /hello` и создаёт независимый recipient replay namespace. Template связывает общий SDK handler с живой регистрацией, закреплёнными SPKI/serial gateway, ограниченной локальной политикой и действующей mTLS-синхронизацией отзывов. Public и signed используют lease до 5s. Существующий public-only installation schema продолжает обслуживаться. См. [стенд](public-http-milestone.md).
+- **Незавершённое:** общий production launcher, JWT/user authority, обновляемые recipient policy/key/session authorities, сквозные сценарии отзывов, rotation и restart. Текущий mixed profile работает на loopback с политикой установки и ограниченным сроком действия. Public strip, trailers, Upgrade/SSE/WS, Admin/WSS/PostgreSQL остаются.
+- **Проверки:** Linux CLI E2E прошли для public-only и mixed со штатными 120s recovery barriers. Mixed E2E подтвердил публичный и подписанный ответ одного handler, одну durable recipient nonce запись и отказы при повторе nonce, неполной подписи, запрещённом методе и отсутствии recipient replay. Для template прошли race/vet, module verify и Linux/Windows SBOM. Cross-compile обоих модулей и затронутых тестовых пакетов прошёл. Первый полный gateway runner остановился на `TestRenewableSignedSSEOutlivesAdmission/HTTP1` с `unexpected EOF`. Три целевых повтора и повторный full runner прошли, причина первого сбоя не установлена.
+- **Блокеры:** для production остаются динамическая политика и ключи, полный launcher и платформенная приёмка. Wire-контракт, зависимости и опубликованные SDK pins сохраняются. Native Windows runtime не проверялся.
+- **Следующий шаг:** связать JWT/user authority с protected routes, затем проверить отзыв, ротацию и restart в сквозном профиле.
 
 ## Срез исходников
 
@@ -25,7 +25,7 @@
 
 ## Оценка готовности
 
-**Стадия: инженерная альфа. Планировочная оценка реализации полного обязательного объёма этапов 1–5 — около 49/100, разумный диапазон 40–55%. Готовность к production не подтверждена.**
+**Стадия: инженерная альфа. Планировочная оценка реализации полного обязательного объёма этапов 1–5 — около 50/100, разумный диапазон 40–55%. Готовность к production не подтверждена.**
 
 Это экспертная модель, а не измеренный процент трудозатрат, покрытия тестами или успешно принятых требований. Веса отражают относительную значимость крупных направлений и могут быть пересмотрены при планировании. Одинаковый балл внутри направления не означает, что каждая его функция реализована одинаково.
 
@@ -37,7 +37,7 @@
 - **3:** есть связанная реализация и компонентные/интеграционные тесты; остаются обязательные функции или приёмка.
 - **4:** полный обязательный объём направления подтверждён соответствующей приёмкой на целевых профилях.
 
-Формула: `sum(вес × балл / 4)`. Веса в сумме дают 100. Баллы launcher повышены с 1 до 2 за работающий ограниченный сквозной профиль; остальные оценки сохранены. Текущий результат: `196 / 4 = 49`, округлённо 49. Ни одна подсистема не получила 4 без доказанной полной приёмки.
+Формула: `sum(вес × балл / 4)`. Веса в сумме дают 100. Public ingress получает 2 за подключение обеих веток доставки к одному прикладному обработчику в ограниченном CLI-профиле. Текущий результат `201 / 4 = 50,25`, округлённо 50. Балл 4 требует полной приёмки.
 
 | Направление | Вес | Балл | Основание и остаток |
 | --- | ---: | ---: | --- |
@@ -50,8 +50,8 @@
 | Admin API, аудит и управление | 10 | 1 | OpenAPI и durable mutation/operation/outbox primitives; [Admin contract](admin-openapi.yaml), [control state](../internal/controlstate/README.md). Нет законченного management listener/RBAC/операций и внешнего аудита. |
 | Admin Web / BFF | 7 | 0 | Есть [schema конфигурации](admin-web.schema.json). Рабочая веб-консоль, OIDC/BFF и редактор прав в исходниках не обнаружены. |
 | Хранилища и recovery | 8 | 2 | SQLite control/replay/revocations, migrations и recovery fences; [control state](../internal/controlstate/README.md). Обязательные PostgreSQL adapters, offline migration между backend и общий suite не завершены. |
-| Публичный ingress и browser integration | 5 | 1 | Есть HTTPS→QUIC, SPA и browser policy tests; [реальный tunnel test](../internal/publichttp/tunnel_test.go). Полный путь ограничен: внешний strip, общий signed/public handler binding, сессионный контроль SSE/WS, public quotas и trusted proxies остаются; [границы](../internal/deployment/README.md). |
-| Launcher, service-template и стенд | 5 | 2 | Добавлен [ограниченный public-only стенд](public-http-milestone.md): два executable, явный provisioning, реальные authority и HTTPS→QUIC→handler с полным recovery barrier. Общий YAML launcher, signed/JWT template bootstrap, полноценный deployment и production acceptance остаются. |
+| Публичный ingress и browser integration | 5 | 2 | HTTPS→QUIC, SPA и browser policy tests. Общий SDK handler подключён к [loopback-профилю](public-http-milestone.md) с реальными credential и replay sources. Внешний strip, сессионный контроль SSE/WS, public quotas и trusted proxies остаются. |
+| Launcher, service-template и стенд | 5 | 2 | [Стенд](public-http-milestone.md) с явным provisioning поддерживает public-only и смешанный профили. Общий YAML launcher, JWT bootstrap и production acceptance остаются. |
 | Эксплуатация, платформы и release acceptance | 5 | 1 | Есть CI definitions Linux/Windows и исторические native milestones. Не подтверждены текущая полная двухплатформенная приёмка, нагрузочные цели, metrics/audit wiring, runbooks и release artifacts; [критерии](acceptance-matrix.md). |
 
 Более точное процентное обещание без декомпозиции оставшейся работы и измерения её сложности создавало бы ложную точность. Надёжнее выводы по воротам поставки:
@@ -87,13 +87,15 @@
 | Public HTTP milestone: Windows | PASS: оба `go build ./...` и deployment/registry/controlstate и template app `go test -c` | Только cross-compile linux→windows/amd64, без native runtime acceptance. |
 | Общий incoming handler: SDK `be805e1` | PASS: full runner (11), targeted native-expiry race, Windows build + delivery/client test compile | Real reverse HTTP/3, обе ветки одного handler, HMAC/RAM replay, no fallback, lease expiry, exact tuple. Тестовые authority callbacks не подтверждают production providers. |
 | Общий incoming handler: новый template SDK pin | PASS: Linux/Windows compiled SBOM, module integrity, govulncheck (`No vulnerabilities found`) | SDK `v0.0.0-20261221104404-be805e170f9e` скачан из опубликованного revision без replace; MIT notice совпадает. Дополнительно PASS: template race/vet/Windows build + app test compile и повторный two-process public-only CLI E2E с реальным 120s barrier. |
+| CLI mixed delivery и public-only regression | PASS: Linux E2E со штатными 120s recovery barriers | Рабочие деревья gateway поверх `42d8a4f` и template поверх `6165696`. Пины SDK соответственно `v0.0.0-20261213094659-06f7c54fa6c6` и `v0.0.0-20261221104404-be805e170f9e`. Отдельный mTLS caller через gateway и reverse HTTP/3 получает ответ общего handler, тест подтверждает commit nonce в recipient DB. |
+| CLI mixed delivery: gateway full runner | PASS: 18 проверок в повторном прогоне | Первый прогон остановился на `unexpected EOF` в HTTP/1 SSE race test. Три целевых race-повтора прошли. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.
 
 ## Критический путь и критерии следующего milestone
 
-1. **Воспроизводимый запуск QUIC + SQLite + обычный HTTP.** Ограниченный loopback public-only профиль реализован и проверен; следующий объём — полный launcher и signed/JWT bootstrap с обязательными authority/providers, provisioning и shutdown. Подготовить инструкцию с тестовыми CA/credentials без секретов в Git. Из чистых checkout получить публичный HTTPS-ответ handler, корректный отказ при отсутствии обязательной конфигурации и завершение обоих процессов. Зафиксировать точные SDK pins и область поддержанного профиля; сохранить отказ полного production launch до подключения всех обязательных настроек.
+1. **Воспроизводимый запуск QUIC + SQLite + обычный HTTP.** Loopback-стенд проверен для public HTTPS и signed background delivery до одного SDK handler. Следующий объём включает JWT/user authority, обновление ключей и политики и полный launcher. Воспроизвести отзыв, ротацию и перезапуск с durable state и зафиксировать проверенные SDK pins и границы профиля.
 2. **Завершить QUIC-функциональность и WSS.** Доказать WebSocket совместимость обычных handlers, bounded streaming/cancel/flow control и изоляцию каналов. Пройти одинаковые сценарии QUIC-only, WSS-only и mixed, где это требуется.
 3. **Собрать control plane.** Runtime Admin API с RBAC/revision/idempotency/publication/audit, затем BFF/Web с редактором прав. Проверить реальные endpoints против OpenAPI, включая отказ и сбои транзакций.
 4. **Закрыть второй backend и эксплуатацию.** PostgreSQL, migration/backup/restore, наблюдаемость, resource limits и общий стенд. Выполнить native Linux/Windows suites и нагрузочные цели.

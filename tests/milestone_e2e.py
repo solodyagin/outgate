@@ -5,11 +5,13 @@ Uses separate gateway and template checkouts and published pins, with GOWORK=off
 Binaries, credentials, databases and logs stay in a private temporary directory.
 """
 import argparse
+from contextlib import closing
 import os
 from pathlib import Path
 import signal
 import socket
 import ssl
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -20,6 +22,7 @@ import urllib.request
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--template", type=Path)
+    parser.add_argument("--mixed", action="store_true")
     args = parser.parse_args()
     gateway = Path(__file__).resolve().parents[1]
     template = (args.template or gateway.parent / "outgate-service-template").resolve()
@@ -31,6 +34,9 @@ def main():
         gateway_bin, service_bin = work / ("outgate"+suffix), work / ("service"+suffix)
         for root, command, output in [(gateway, "./cmd/outgate", gateway_bin), (template, "./cmd/service", service_bin)]:
             subprocess.run(["go", "build", "-o", str(output), command], cwd=root, env=env, check=True)
+        if args.mixed:
+            caller_bin = work / ("caller"+suffix)
+            subprocess.run(["go", "build", "-o", str(caller_bin), "./tests/testdata/milestone_caller"], cwd=gateway, env=env, check=True)
         sockets = [socket.socket() for _ in range(3)]
         for sock in sockets:
             sock.bind(("127.0.0.1", 0))
@@ -39,6 +45,8 @@ def main():
             sock.close()
         installation = work / "installation"
         provision = [str(gateway_bin), "provision-demo", "-service-binary", str(service_bin), "-dir", str(installation), "-https", public, "-quic", quic, "-service-https", service]
+        if args.mixed:
+            provision += ["-caller-binary", str(caller_bin)]
         subprocess.run(provision, check=True, capture_output=True)
         assert subprocess.run(provision, capture_output=True).returncode != 0, "provision overwrote installation"
         for binary in (gateway_bin, service_bin):
@@ -50,12 +58,21 @@ def main():
         grant.write_bytes(secret)
         assert invalid.returncode != 0, "invalid grant accepted"
         del secret
+        recipient_replay = installation / "service-replay.db"
+        if args.mixed:
+            parked = recipient_replay.with_suffix(".parked")
+            recipient_replay.rename(parked)
+            launch = [str(service_bin), "serve-milestone", "-config", str(installation / "service.json")]
+            assert subprocess.run(launch, capture_output=True, timeout=10).returncode != 0, "missing recipient replay accepted"
+            assert not recipient_replay.exists(), "recipient replay recreated on startup"
+            parked.rename(recipient_replay)
         trusted = ssl.create_default_context(cafile=str(installation / "ca.pem"))
         origin = "https://"+public
 
-        def request(path="/hello", context=trusted):
+        def request(path="/hello", context=trusted, headers=None):
             try:
-                with urllib.request.urlopen(origin+path, context=context, timeout=2) as response:
+                req = urllib.request.Request(origin+path, headers=headers or {})
+                with urllib.request.urlopen(req, context=context, timeout=2) as response:
                     return response.status, response.read(4096)
             except urllib.error.HTTPError as error:
                 return error.code, error.read(4096)
@@ -96,12 +113,25 @@ def main():
                     time.sleep(.5)
                 assert request("/unknown")[0] == 404
                 print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
+                if args.mixed:
+                    assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
+                    subprocess.run([str(caller_bin), str(installation), service], env=env, check=True, timeout=15)
+                    replay_uri = recipient_replay.as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(replay_uri, uri=True)) as db:
+                        rows = db.execute("SELECT leg, caller, key_id FROM replay_nonces").fetchall()
+                    assert rows == [("outgategateway", "caller", "recipient-1")], "signed delivery did not commit exactly one recipient nonce"
+                    print("PASS mTLS caller -> signed QUIC/HTTP3 -> same handler; durable recipient nonce and refusals", flush=True)
                 processes[1].send_signal(signal.SIGTERM)
                 assert processes[1].wait(timeout=35) == 0, "service shutdown failed"
                 assert request()[0] == 503, "disconnected route used fallback"
                 processes[0].send_signal(signal.SIGTERM)
                 assert processes[0].wait(timeout=35) == 0, "gateway shutdown failed"
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
+            except Exception:
+                for label, log in [("gateway", gateway_log), ("service", service_log)]:
+                    log.seek(0)
+                    print(f"{label} diagnostics: {log.read(4096)}", flush=True)
+                raise
             finally:
                 for process in reversed(processes):
                     if process.poll() is None:

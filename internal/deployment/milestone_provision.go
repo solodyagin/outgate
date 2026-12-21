@@ -31,6 +31,36 @@ import (
 // never overwrites a directory or repairs/restores existing state. Test CA keys
 // live only during issuance. Grant secrets are written once, never printed.
 func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath string) (failure error) {
+	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, "")
+}
+
+func ProvisionMixedMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string) error {
+	if callerArtifact == "" {
+		return ErrMilestone
+	}
+	return provisionMilestone(ctx, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact)
+}
+
+func milestoneArtifact(path string) (string, error) {
+	artifact, err := os.Open(path)
+	if err != nil {
+		return "", ErrMilestone
+	}
+	defer artifact.Close()
+	info, err := artifact.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 1<<30 {
+		return "", ErrMilestone
+	}
+	hash := sha256.New()
+	copied, err := io.Copy(hash, io.LimitReader(artifact, (1<<30)+1))
+	after, statErr := artifact.Stat()
+	if err != nil || statErr != nil || copied != info.Size() || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+		return "", ErrMilestone
+	}
+	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string) (failure error) {
 	if ctx == nil || ctx.Err() != nil || directory == "" {
 		return ErrMilestone
 	}
@@ -40,6 +70,15 @@ func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	}
 	until := time.Now().UTC().Truncate(time.Second).Add(45 * time.Minute)
 	c := MilestoneInstallation{Profile: MilestoneProfile, HTTPS: https, QUIC: quic, ServiceHTTPS: serviceHTTPS, ValidUntil: until, MinimumRevision: 4}
+	var callerDigest string
+	if callerArtifact != "" {
+		c.Profile = mixedMilestoneProfile
+		c.MinimumRevision++
+		callerDigest, err = milestoneArtifact(callerArtifact)
+		if err != nil {
+			return err
+		}
+	}
 	if _, err = rand.Read(c.ControlEpoch[:]); err != nil {
 		return ErrMilestone
 	}
@@ -49,23 +88,10 @@ func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	if c.validate() != nil {
 		return ErrMilestone
 	}
-	artifact, err := os.Open(artifactPath)
+	artifactDigest, err := milestoneArtifact(artifactPath)
 	if err != nil {
-		return ErrMilestone
+		return err
 	}
-	info, err := artifact.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 1<<30 {
-		artifact.Close()
-		return ErrMilestone
-	}
-	hash := sha256.New()
-	copied, err := io.Copy(hash, io.LimitReader(artifact, (1<<30)+1))
-	after, statErr := artifact.Stat()
-	artifact.Close()
-	if err != nil || statErr != nil || copied != info.Size() || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
-		return ErrMilestone
-	}
-	artifactDigest := "sha256:" + hex.EncodeToString(hash.Sum(nil))
 	if os.Mkdir(root, 0700) != nil {
 		return ErrMilestone
 	}
@@ -130,6 +156,9 @@ func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 			}
 		} else {
 			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+			if service == "caller" {
+				prefix = "caller"
+			}
 		}
 		leaf.URIs = []*url.URL{{Scheme: "spiffe", Host: "outgate.test", Path: "/service/" + service + "/instance/" + instance}}
 		der, e := x509.CreateCertificate(rand.Reader, leaf, ca, public, key)
@@ -150,12 +179,20 @@ func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		}
 		return x509.ParseCertificate(der)
 	}
-	if _, err = issue(2, "gateway", "gateway-1", true); err != nil {
+	gatewayLeaf, err := issue(2, "gateway", "gateway-1", true)
+	if err != nil {
 		return err
 	}
 	leaf, err := issue(3, "demo", "demo-1", false)
 	if err != nil {
 		return err
+	}
+	var callerLeaf *x509.Certificate
+	if callerDigest != "" {
+		callerLeaf, err = issue(4, "caller", "caller-1", false)
+		if err != nil {
+			return err
+		}
 	}
 	for _, name := range []string{"caller.key", "recipient.key"} {
 		var secret [32]byte
@@ -194,11 +231,29 @@ func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	if err != nil {
 		return err
 	}
+	var access controlstate.AccessSnapshot
+	var callerGrantID string
+	if callerLeaf != nil {
+		ch, err = change()
+		if err != nil {
+			return err
+		}
+		spki := sha256.Sum256(callerLeaf.RawSubjectPublicKeyInfo)
+		callerGrant, err := store.IssueGrant(ctx, ch, controlstate.GrantBinding{ServiceID: "caller", InstanceID: "caller-1", Version: "1.0.0", Paths: []string{"/caller"}, PathMode: "preserve", SPKI: hex.EncodeToString(spki[:]), ArtifactDigest: callerDigest, ExpiresAt: until, CredentialGeneration: 1})
+		if err != nil {
+			return err
+		}
+		callerGrantID = callerGrant.Record.GrantID
+		if err = write("caller-grant-id", []byte(callerGrantID)); err != nil {
+			return err
+		}
+		access.Policies = []controlstate.AccessPolicy{{Caller: "caller", Target: "demo", Paths: []string{"/hello"}, Methods: []string{"GET"}, AllowBackground: true}}
+	}
 	ch, err = change()
 	if err != nil {
 		return err
 	}
-	if _, err = store.ReplaceAccess(ctx, ch, controlstate.AccessSnapshot{}); err != nil {
+	if _, err = store.ReplaceAccess(ctx, ch, access); err != nil {
 		return err
 	}
 	reg, err := registry.New(routes)
@@ -225,7 +280,7 @@ func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	// Recipient epoch is pinned from the trusted installation, never learned
 	// from the HTTPS response. It must match the credential source epoch.
 	serviceEpoch := c.ControlEpoch
-	credentialConfig := revocation.CredentialSQLiteConfig{Path: filepath.Join(root, "service-revocations.db"), Epoch: serviceEpoch, ServiceID: "demo", Owners: []string{"demo", "gateway"}, Capacity: 1024, MaxBatch: 128}
+	credentialConfig := revocation.CredentialSQLiteConfig{Path: filepath.Join(root, "service-revocations.db"), Epoch: serviceEpoch, ServiceID: "demo", Owners: control.CredentialRevocations.Recipients["demo"], Capacity: 1024, MaxBatch: 128}
 	if err = revocation.InitializeCredentialSQLite(ctx, credentialConfig); err != nil {
 		return err
 	}
@@ -237,7 +292,21 @@ func ProvisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	}
 	caps := v1.BaselineCapabilities()
 	registration := v1.Register{Type: "register", ProtocolVersion: 1, ProtocolMinor: 1, Capabilities: caps, RequiredCapabilities: caps, ServiceID: "demo", InstanceID: "demo-1", Version: "1.0.0", Paths: []string{"/hello"}, PathMode: "preserve", MaxConcurrentRequests: 16, ReadinessCheckConfigured: true}
-	serviceConfig := map[string]any{"profile": MilestoneProfile, "artifact_digest": artifactDigest, "address": quic, "revocation_endpoint": "https://" + serviceHTTPS + "/outgate/revocations", "server_name": hostMilestone(quic), "trust_domain": "outgate.test", "registration": registration, "grant_id": grant.Record.GrantID, "valid_until": until, "revocation_epoch": serviceEpoch}
+	serviceConfig := map[string]any{"profile": c.Profile, "artifact_digest": artifactDigest, "address": quic, "revocation_endpoint": "https://" + serviceHTTPS + "/outgate/revocations", "server_name": hostMilestone(quic), "trust_domain": "outgate.test", "registration": registration, "grant_id": grant.Record.GrantID, "valid_until": until, "revocation_epoch": serviceEpoch}
+	if callerLeaf != nil {
+		recipientReplay := replay.SQLiteConfig{Path: filepath.Join(root, "service-replay.db"), Namespace: "outgate:recipient:demo", Capacity: 2000, CallerCapacity: 1000, AdmittedRPS: 2, AdmittedBurst: 8}
+		if _, err = rand.Read(recipientReplay.Epoch[:]); err != nil {
+			return err
+		}
+		if err = replay.InitializeSQLite(ctx, recipientReplay); err != nil {
+			return err
+		}
+		gatewaySPKI := sha256.Sum256(gatewayLeaf.RawSubjectPublicKeyInfo)
+		serviceConfig["mixed"] = map[string]any{
+			"gateway_spki": gatewaySPKI, "gateway_serial": gatewayLeaf.SerialNumber.Text(16),
+			"caller_grant_id": callerGrantID, "replay_epoch": recipientReplay.Epoch,
+		}
+	}
 	if err = document("service.json", serviceConfig); err != nil {
 		return err
 	}
