@@ -1,6 +1,6 @@
 # Карта контекста gateway
 
-Читайте эту карту, актуальную «Точку продолжения» в `../../project-notes/implementation-status.md` (если доступна), затем только нужные разделы и затронутый код с тестами. Карта не заменяет нормативные требования и не подтверждает готовность реализации. Для SDK используйте его [карту](https://github.com/solodyagin/outgate-sdk/blob/main/docs/context-map.md); локально — соседний checkout `../outgate-sdk` от корня gateway.
+Читайте эту карту, актуальную «Точку продолжения» в [implementation-status.md](implementation-status.md), затем только нужные разделы и затронутый код с тестами. Карта не заменяет нормативные требования и не подтверждает готовность реализации. Для SDK используйте его [карту](https://github.com/solodyagin/outgate-sdk/blob/main/docs/context-map.md); локально — соседний checkout `../outgate-sdk` от корня gateway.
 
 | Задача | Разделы нормативного контракта | Код / проверки |
 |---|---|---|
