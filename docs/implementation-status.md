@@ -1,23 +1,23 @@
 # Статус реализации Outgate
 
-Обновлено: 2026-12-21. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
+Обновлено: 2026-12-23. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
 
 ## Точка продолжения
 
-- **Задача:** подключить проверенный browser JWT к публичному SSE в loopback-профиле и подтвердить точечный отзыв через два процесса.
-- **Результат:** `provision-demo -browser-sse` явно включает `GET /protected/events`. Gateway разрешает SSE для точного маршрута `demo` и origin установки. Service-template проверяет access JWT и роль `reader`, привязывает сессию через `delivery.BindUserSession` и использует durable user revocations при допуске и продлении. SDK ограничивает SSE восемью активными потоками на экземпляр и сбрасывает исходный native HTTP/3 stream при отзыве, истечении или потере актуального допуска.
-- **Незавершённое:** production launcher, per-session quotas, WebSocket/Hijack, native Windows приёмка и запуск из браузера. Сквозная клиентская проверка использует HTTP/2 Bearer-запросы.
-- **Проверки:** Linux CLI `--browser-sse` и `--protected`, 18 проверок gateway, template race/vet, module integrity, Linux и Windows compiled SBOM, MIT notice, govulncheck без находок, Windows build и test compile затронутых пакетов. Реальный mTLS отзыв закрывает нужный поток после продления первоначального допуска, блокирует повторное открытие и сохраняет соседний поток. Без флага SSE маршрут отвечает 404.
-- **Блокеры:** для loopback SSE блокеров нет. Native Windows и браузерную проверку следует выполнить в соответствующих средах.
-- **Следующий шаг:** добавить лимит потоков на проверенный `issuer + sid` с удержанием слота до фактического завершения каждого потока. Проверить исчерпание, освобождение и независимость сессий на том же транспорте.
+- **Задача:** опубликовать квоту публичных SSE в SDK, подключить её в service-template и подтвердить `429`, освобождение слота и независимость сессий через публичный HTTPS.
+- **Результат:** SDK `42a807c` опубликован в `main`. Service-template закрепляет эту ревизию и допускает два потока на проверенные `issuer` и `sid` при общем лимите восемь на экземпляр. На одном публичном HTTPS/HTTP/2-соединении третий поток той же сессии получил `429` с `Retry-After: 1`. После закрытия одного потока новый запрос той же сессии снова получил heartbeat. Другая сессия продолжала получать события при исчерпании квоты и после точечного mTLS-отзыва.
+- **Незавершённое:** production launcher, WebSocket/Hijack, native Windows приёмка и запуск из браузера.
+- **Проверки:** Linux `--browser-sse` с реальными процессами, HTTPS→reverse QUIC/HTTP3 и 120-секундным recovery, gateway full (18), SDK full (11), пять целевых SDK race-прогонов reverse HTTP/3 и Windows/amd64 build/test compile. Service-template race/vet, module integrity, Linux/Windows compiled SBOM, MIT notice, govulncheck и Windows/amd64 build/test compile. SDK-тест проверяет удержание слота после reset, разные `jti` одной сессии и одинаковый `sid` у разных issuer.
+- **Блокеры:** native Windows и браузерная проверка требуют соответствующих сред.
+- **Следующий шаг:** связать сессионную авторизацию с жизненным циклом WebSocket/Hijack и проверить удержание слота после возврата обработчика.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса | Явное включение защищённого публичного SSE и HTTPS E2E | `v0.0.0-20261213094659-06f7c54fa6c6` |
-| SDK | `bd5635b` | Browser session binding и native SSE reset | — |
-| Service template | `17cf0c7` | JWT, проверенный пользовательский контекст и обновление допуска SSE | `v0.0.0-20261221203255-bd5635b470d0` |
+| Gateway | Коммит с этой редакцией статуса | HTTPS E2E квоты и освобождения слота | `v0.0.0-20261213094659-06f7c54fa6c6` |
+| SDK | `42a807c` | Квота на проверенную пару `issuer + sid` для публичного SSE | — |
+| Service template | `3b2c768` | Опубликованный SDK pin и квота публичных SSE на сессию | `v0.0.0-20261223073701-42a807c6b68e` |
 
 SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
@@ -92,6 +92,7 @@ SDK и template хранятся в отдельных репозиториях.
 | Durable issuer metadata и отзыв активного SSE | PASS: gateway full (18), Windows build/test compile | Gateway `358c56a`. SQLite checkpoint отвергает откат revision и потерю retirement после повторного открытия. SDK mTLS публикация закрывает отозванный подписанный HTTP/2 SSE-поток на gateway. Соседний поток остаётся доступен, повторного dispatch нет. Получатель в SSE-тесте контролируемый. |
 | Публичное SSE в SDK | PASS: SDK full (11), Windows build/test compile | SDK `bd5635b`. Native reverse HTTP/3 и SQLite подтверждают закрытие конкретного SSE-потока после отзыва, по сроку и при потере свежести. Тест использует доверенный fixture вместо прикладного browser JWT и проверяет сохранение соседнего потока. Gateway и template используют прежние pins. |
 | Защищённое публичное SSE в CLI | PASS: Linux E2E `--browser-sse` и `--protected`, gateway full (18), template race/vet, Linux/Windows SBOM, govulncheck, Windows build/test compile | Ревизии в срезе выше. После реального 120s recovery два HTTPS/HTTP/2 потока идут через reverse QUIC/HTTP3. Проверены JWT, роль, Origin, 404 без opt-in, отказ после отзыва и изоляция активного потока при mTLS-публикации `sid`. |
+| Квота защищённого SSE в CLI | PASS: Linux E2E `--browser-sse`, gateway full (18), template race/vet, Linux/Windows SBOM и Windows build/test compile | SDK `42a807c`, template `3b2c768`. Публичный HTTP/2 возвращает `429` с `Retry-After: 1` при двух активных потоках одной сессии. Закрытие потока позволяет открыть новый, другая сессия сохраняет доставку. Оба сервиса прошли штатное окно recovery. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.

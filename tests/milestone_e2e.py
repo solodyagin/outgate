@@ -30,7 +30,7 @@ def main():
     lifecycle = parser.add_mutually_exclusive_group()
     lifecycle.add_argument("--revocations", action="store_true", help="publish a session revoke and restart the protected profile")
     lifecycle.add_argument("--managed-jwks", action="store_true", help="rotate the HTTPS delegation JWKS")
-    lifecycle.add_argument("--browser-sse", action="store_true", help="revoke an active public browser SSE session")
+    lifecycle.add_argument("--browser-sse", action="store_true", help="check public browser SSE quotas, cleanup and revocation")
     args = parser.parse_args()
     if args.revocations or args.managed_jwks or args.browser_sse:
         if args.mixed:
@@ -213,7 +213,7 @@ def main():
                     print("PASS managed HTTPS JWKS rotation at gateway and recipient", flush=True)
                 if args.browser_sse:
                     subprocess.run([str(caller_bin), "browser-sse", str(installation), public, str(keys)], env=env, check=True, timeout=40)
-                    print("PASS protected HTTPS SSE, targeted session revoke and surviving sibling stream", flush=True)
+                    print("PASS HTTPS SSE quota 429, slot reuse, targeted session revoke and surviving sibling stream", flush=True)
                 stop_pair(running)
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:
