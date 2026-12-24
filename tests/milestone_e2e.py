@@ -32,8 +32,9 @@ def main():
     lifecycle.add_argument("--managed-jwks", action="store_true", help="rotate the HTTPS delegation JWKS")
     lifecycle.add_argument("--browser-sse", action="store_true", help="check public browser SSE quotas, cleanup and revocation")
     lifecycle.add_argument("--browser-websocket", action="store_true", help="check public WebSocket quotas, cleanup and revocation")
+    lifecycle.add_argument("--websocket-drain", action="store_true", help="drain the gateway with two active public WebSockets")
     args = parser.parse_args()
-    if args.revocations or args.managed_jwks or args.browser_sse or args.browser_websocket:
+    if args.revocations or args.managed_jwks or args.browser_sse or args.browser_websocket or args.websocket_drain:
         if args.mixed:
             parser.error("issuer lifecycle checks require the protected profile")
         args.protected = True
@@ -105,7 +106,7 @@ def main():
             provision += ["-issuer-publisher-binary", str(caller_bin)]
         if args.browser_sse:
             provision += ["-browser-sse"]
-        if args.browser_websocket:
+        if args.browser_websocket or args.websocket_drain:
             provision += ["-browser-websocket"]
         subprocess.run(provision, check=True, capture_output=True)
         assert subprocess.run(provision, capture_output=True).returncode != 0, "provision overwrote installation"
@@ -189,7 +190,7 @@ def main():
                 assert request(headers={"Connection": "Upgrade", "Upgrade": "websocket"})[0] == 404, "ordinary route accepted Upgrade"
                 if not args.browser_sse:
                     assert request("/protected/events")[0] == 404, "browser SSE enabled by default"
-                if not args.browser_websocket:
+                if not (args.browser_websocket or args.websocket_drain):
                     assert request("/protected/socket")[0] == 404, "browser WebSocket enabled by default"
                 print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
                 if args.mixed or args.protected:
@@ -223,7 +224,20 @@ def main():
                 if args.browser_websocket:
                     subprocess.run([str(caller_bin), "browser-websocket", str(installation), public, str(keys)], env=env, check=True, timeout=40)
                     print("PASS HTTPS WebSocket Upgrade -> QUIC CONNECT, post-handler quota 429, slot reuse and targeted session revoke", flush=True)
-                stop_pair(running)
+                if args.websocket_drain:
+                    command = [str(caller_bin), "websocket-drain", str(installation), public, str(keys)]
+                    checker = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                    processes.append(checker)
+                    assert checker.stdout.readline() == "ready\n", "WebSocket client failed before drain"
+                    running[0].send_signal(signal.SIGTERM)
+                    assert checker.communicate(input="drain\n", timeout=40)[0] == "", "unexpected drain client output"
+                    assert checker.returncode == 0, "WebSocket drain checks failed"
+                    running[1].send_signal(signal.SIGTERM)
+                    assert running[0].wait(timeout=5) == 0, "gateway did not join forced drain cleanup"
+                    assert running[1].wait(timeout=35) == 0, "service did not release its session slots"
+                    print("PASS new Upgrade returns 503, active WebSockets echo until the deadline, forced close and slot cleanup", flush=True)
+                else:
+                    stop_pair(running)
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:
                 for label, log in [("gateway", gateway_log), ("service", service_log)]:

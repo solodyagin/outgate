@@ -70,13 +70,6 @@ type ingressRuntime interface {
 func serveIngress(ctx context.Context, runtime ingressRuntime, public *http.Server, service net.Listener, packet net.PacketConn, frontend net.Listener, beforeRuntimeShutdown func()) error {
 	requests, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
-	priorBase := public.BaseContext
-	public.BaseContext = func(listener net.Listener) context.Context {
-		if priorBase != nil {
-			return priorBase(listener)
-		}
-		return requests
-	}
 	var handlers sync.WaitGroup
 	var mu sync.Mutex
 	stopping := false
@@ -91,7 +84,11 @@ func serveIngress(ctx context.Context, runtime ingressRuntime, public *http.Serv
 		handlers.Add(1)
 		mu.Unlock()
 		defer handlers.Done()
-		handler.ServeHTTP(w, r)
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(requests, cancel)
+		defer stop()
+		handler.ServeHTTP(w, r.WithContext(ctx))
 	})
 	type result struct {
 		public bool
@@ -111,16 +108,31 @@ func serveIngress(ctx context.Context, runtime ingressRuntime, public *http.Serv
 	mu.Lock()
 	stopping = true
 	mu.Unlock()
-	publicErr := public.Shutdown(grace)
-	if publicErr != nil {
-		_ = public.Close()
+	// net/http no longer owns hijacked connections. Keep authority feeds and
+	// reverse QUIC alive until every tracked public request finishes or the
+	// shared grace expires. New public requests see the closed admission gate.
+	publicDone := make(chan struct{})
+	go func() { handlers.Wait(); close(publicDone) }()
+	select {
+	case <-publicDone:
+	case <-grace.Done():
+	}
+	var publicErr error
+	if grace.Err() == nil {
+		publicErr = public.Shutdown(grace)
 	}
 	cancelRequests()
-	handlers.Wait()
+	if grace.Err() != nil || publicErr != nil {
+		_ = public.Close()
+	}
+	<-publicDone
 	if beforeRuntimeShutdown != nil {
 		beforeRuntimeShutdown()
 	}
-	runtimeErr := runtime.GracefulShutdown(grace)
+	var runtimeErr error
+	if grace.Err() == nil {
+		runtimeErr = runtime.GracefulShutdown(grace)
+	}
 	// Caller deadlines do not prove actual cleanup. Join the owner before the
 	// borrowed key sources can be closed by RunIngress's defers.
 	cleanupErr := runtime.Shutdown(context.Background())
@@ -148,6 +160,15 @@ func serveIngress(ctx context.Context, runtime ingressRuntime, public *http.Serv
 	}
 	for range remaining {
 		collect(<-results)
+	}
+	if grace.Err() == context.DeadlineExceeded {
+		// Expiry chooses forced shutdown. Actual cleanup was joined above.
+		if publicErr == context.DeadlineExceeded {
+			publicErr = nil
+		}
+		if runtimeErr == context.DeadlineExceeded {
+			runtimeErr = nil
+		}
 	}
 	return errors.Join(serveErr, publicErr, runtimeErr, cleanupErr)
 }

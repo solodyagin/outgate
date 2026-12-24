@@ -72,10 +72,13 @@ func serveWebSocket(w http.ResponseWriter, r *http.Request, tunnel http.RoundTri
 			}
 		},
 	}
-	proxy.ServeHTTP(websocketWriter{w}, r)
+	proxy.ServeHTTP(websocketWriter{ResponseWriter: w, ctx: r.Context()}, r)
 }
 
-type websocketWriter struct{ http.ResponseWriter }
+type websocketWriter struct {
+	http.ResponseWriter
+	ctx context.Context
+}
 
 func (w websocketWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
@@ -86,6 +89,7 @@ func (w websocketWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 	// ReverseProxy copies from the hijacked Conn. Read through the HTTP
 	// parser's buffer so bytes read ahead with the handshake reach the tunnel.
+	context.AfterFunc(w.ctx, func() { _ = conn.Close() })
 	client := &websocketClientConn{Conn: conn, reader: buffered.Reader}
 	return client, bufio.NewReadWriter(buffered.Reader, bufio.NewWriter(client)), nil
 }

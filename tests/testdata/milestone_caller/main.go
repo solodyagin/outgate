@@ -18,7 +18,7 @@ import (
 )
 
 func main() {
-	if len(os.Args) >= 3 && (os.Args[1] == "publish" || os.Args[1] == "revoked" || os.Args[1] == "rotate" || os.Args[1] == "jwks-keys" || os.Args[1] == "browser-sse" || os.Args[1] == "browser-websocket") {
+	if len(os.Args) >= 3 && (os.Args[1] == "publish" || os.Args[1] == "revoked" || os.Args[1] == "rotate" || os.Args[1] == "jwks-keys" || os.Args[1] == "browser-sse" || os.Args[1] == "browser-websocket" || os.Args[1] == "websocket-drain") {
 		var err error
 		switch {
 		case os.Args[1] == "publish" && len(os.Args) == 3:
@@ -36,6 +36,8 @@ func main() {
 			err = exerciseBrowserSSE(os.Args[2], os.Args[3], os.Args[4])
 		case os.Args[1] == "browser-websocket" && len(os.Args) == 5:
 			err = exerciseBrowserWebSocket(os.Args[2], os.Args[3], os.Args[4])
+		case os.Args[1] == "websocket-drain" && len(os.Args) == 5:
+			err = exerciseWebSocketDrain(os.Args[2], os.Args[3], os.Args[4])
 		default:
 			err = fmt.Errorf("invalid issuer fixture command")
 		}

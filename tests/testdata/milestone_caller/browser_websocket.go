@@ -8,27 +8,33 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"time"
 )
 
-func exerciseBrowserWebSocket(root, public, keys string) error {
+func browserWebSocketRequests(ctx context.Context, root, public, keys string) (func(string, string, string) (*http.Response, error), func(), error) {
 	roots, err := fixtureRoots(root)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	transport := &http.Transport{Protocols: protocols, ResponseHeaderTimeout: 5 * time.Second,
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots}}
-	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	origin := "https://" + public
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	open := func(role, session, from string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/protected/socket?mode=echo", nil)
 		if err != nil {
 			return nil, err
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			// The upgraded body owns the socket. Bound its I/O even after
+			// net/http has handed it over to the caller.
+			trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+				_ = info.Conn.SetDeadline(deadline)
+			}}
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 		}
 		req.Header.Set("Connection", "Upgrade")
 		req.Header.Set("Upgrade", "websocket")
@@ -46,6 +52,28 @@ func exerciseBrowserWebSocket(root, public, keys string) error {
 		}
 		return client.Do(req)
 	}
+	return open, transport.CloseIdleConnections, nil
+}
+
+func acceptWebSocketResponse(response *http.Response) (io.ReadWriteCloser, error) {
+	conn, upgraded := response.Body.(io.ReadWriteCloser)
+	if response.StatusCode != http.StatusSwitchingProtocols || !upgraded ||
+		response.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		_ = response.Body.Close()
+		return nil, fmt.Errorf("invalid public WebSocket handshake (%d)", response.StatusCode)
+	}
+	return conn, nil
+}
+
+func exerciseBrowserWebSocket(root, public, keys string) error {
+	origin := "https://" + public
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	open, closeIdle, err := browserWebSocketRequests(ctx, root, public, keys)
+	if err != nil {
+		return err
+	}
+	defer closeIdle()
 	for _, test := range []struct {
 		role, origin string
 		status       int
@@ -59,21 +87,12 @@ func exerciseBrowserWebSocket(root, public, keys string) error {
 			return fmt.Errorf("WebSocket access check returned %d, want %d", response.StatusCode, test.status)
 		}
 	}
-	connect := func(response *http.Response) (io.ReadWriteCloser, error) {
-		conn, upgraded := response.Body.(io.ReadWriteCloser)
-		if response.StatusCode != http.StatusSwitchingProtocols || !upgraded ||
-			response.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
-			_ = response.Body.Close()
-			return nil, fmt.Errorf("invalid public WebSocket handshake (%d)", response.StatusCode)
-		}
-		return conn, nil
-	}
 	watch := func(session string) (io.ReadWriteCloser, error) {
 		response, err := open("reader", session, origin)
 		if err != nil {
 			return nil, err
 		}
-		return connect(response)
+		return acceptWebSocketResponse(response)
 	}
 	first, err := watch("demo-session")
 	if err != nil {
@@ -114,7 +133,7 @@ func exerciseBrowserWebSocket(root, public, keys string) error {
 			return err
 		}
 		if response.StatusCode != http.StatusTooManyRequests {
-			replacement, err = connect(response)
+			replacement, err = acceptWebSocketResponse(response)
 			if err != nil {
 				return err
 			}

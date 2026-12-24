@@ -4,20 +4,20 @@
 
 ## Точка продолжения
 
-- **Задача.** Подключить публичный HTTPS WebSocket Upgrade к внутреннему QUIC CONNECT и проверить жизненный цикл сессии на двухпроцессном стенде.
-- **Результат.** `-browser-websocket` открывает точный маршрут `/protected/socket` с проверкой Origin, JWT и роли. Gateway закрепляет выбранный маршрут за активной QUIC-сессией. Сервис завершает handshake через Gorilla WebSocket и возвращает управление SDK, а эхо-цикл продолжает обмен кадрами. Два соединения удерживают квоту после возврата обработчиков. Третье получает `429` с `Retry-After: 1`. После закрытия одного соединения новое занимает его слот. mTLS-отзыв закрывает оба активных соединения выбранного `sid`, повторный Upgrade получает `403`, соседняя сессия продолжает обмен.
-- **Незавершённое.** WSS, программируемые production-параметры публичного WebSocket, приёмка drain с активными WebSocket, нативная Windows приёмка и запуск из браузера.
-- **Проверки.** Двухпроцессный HTTPS/HTTP/1.1 → reverse HTTP/3 CONNECT на Linux с реальным 120-секундным recovery и регрессия HTTPS/HTTP/2 SSE. SDK full (11), gateway full (18), шаблон race/vet, module integrity, Linux/Windows SBOM и govulncheck. Windows/amd64 build и test compile выполнены для затронутых модулей.
+- **Задача.** Проверить graceful drain публичных WebSocket при остановке шлюза на двухпроцессном HTTPS-стенде.
+- **Результат.** После `SIGTERM` шлюз отвечает `503` на новые публичные Upgrade. Два WebSocket одной сессии остаются открыты и обмениваются кадрами по QUIC CONNECT в течение штатного 30-секундного окна. По истечении окна шлюз отменяет проксирование, закрывает hijacked-соединения и ждёт очистки публичных обработчиков и QUIC. При завершении SDK шаблон проверяет, что в пуле осталось ноль активных слотов.
+- **Незавершённое.** WSS, программируемые production-параметры публичного WebSocket, приёмка остановки со стороны сервиса при открытых WebSocket, нативная Windows приёмка и запуск из браузера.
+- **Проверки.** `--websocket-drain` и регрессия `--browser-websocket` на Linux с реальным 120-секундным recovery. Gateway full (18), шаблон race/vet и compiled SBOM Linux, Windows/amd64 build и test compile затронутых пакетов. SDK использует проверенную ревизию `784cb21`.
 - **Блокеры.** Нативная Windows и браузерная приёмка требуют соответствующих сред.
-- **Следующий шаг.** Проверить общий graceful drain с активным WebSocket и принудительное закрытие по дедлайну на двухпроцессном стенде.
+- **Следующий шаг.** Проверить drain открытых WebSocket при остановке со стороны сервиса с обновлением допусков до дедлайна.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса | Публичный WebSocket Upgrade через QUIC CONNECT и двухпроцессная проверка | `v0.0.0-20261224102443-784cb2198868` |
+| Gateway | Коммит с этой редакцией статуса | Drain открытых WebSocket на двухпроцессном HTTPS-стенде | `v0.0.0-20261224102443-784cb2198868` |
 | SDK | `784cb21` | Сессионная квота WebSocket и внутренний QUIC CONNECT | — |
-| Service template | `823ad85` | Эхо-маршрут WebSocket и общая сессионная квота | `v0.0.0-20261224102443-784cb2198868` |
+| Service template | `5be9676` | Проверка освобождения сессионных слотов после остановки | `v0.0.0-20261224102443-784cb2198868` |
 
 SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
@@ -40,7 +40,7 @@ SDK и template хранятся в отдельных репозиториях.
 | Направление | Вес | Балл | Основание и остаток |
 | --- | ---: | ---: | --- |
 | Контракты и совместимость | 10 | 3 | Schemas, golden corpus, validators, историческая контрактная приёмка. Нет полного live Admin API и релизной совместимости; см. [матрицу](acceptance-matrix.md), [compatibility](compatibility.md). |
-| QUIC и lifecycle | 15 | 3 | HTTP/3, admission, reconnect, readiness, drain, quotas и WebSocket CONNECT. Остаются приёмка drain с открытыми WebSocket и полная платформенная приёмка. [Runtime](../internal/transport/quictunnel/runtime.go) · [Межмодульные тесты](../internal/transport/quictunnel/driver_test.go) |
+| QUIC и lifecycle | 15 | 3 | HTTP/3, admission, reconnect, readiness, drain, quotas и WebSocket CONNECT. Проверен drain публичного WebSocket при остановке шлюза. Остаются остановка со стороны сервиса с открытыми WebSocket и полная платформенная приёмка. [Runtime](../internal/transport/quictunnel/runtime.go) · [Межмодульные тесты](../internal/transport/quictunnel/driver_test.go) |
 | WSS | 8 | 1 | Wire codecs и state machine в SDK; [контракт](protocol.md). Готового socket adapter и сквозного WSS path нет; см. [SDK README](https://github.com/solodyagin/outgate-sdk/blob/896f1e4d5d8b5b9afbe6c13e209fef9d181a1f6f/README.md). |
 | WebSocket | 7 | 2 | Публичный HTTPS Upgrade через QUIC CONNECT предоставляет Gorilla WebSocket виртуальный HTTP/1.1 и `Hijacker` с сессионной квотой. Остаются WSS, матрица совместимости прикладных библиотек и полная приёмка. |
 | Identity, credentials и межсервисные вызовы | 12 | 3 | mTLS, signed delivery, replay, managed issuer, durable revocations, renewal, discovery; [servicecall](../internal/servicecall/README.md), [renewal tests](../internal/servicecall/security_renewal_test.go). Не завершены полный запуск providers, reload и production-приёмка. |
