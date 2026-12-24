@@ -16,6 +16,7 @@ import (
 
 const protectedMilestoneProfile = "protected-http-milestone-v1"
 const milestoneBrowserEvents = "/protected/events"
+const milestoneBrowserSocket = "/protected/socket"
 
 // MilestoneJWTFiles are public keys supplied by an operator-controlled issuer.
 // The bounded profile owns no signing credentials or token issuance.
@@ -24,6 +25,7 @@ type MilestoneJWTFiles struct {
 	PublisherArtifact                string
 	JWKSURL, JWKSCA                  string
 	BrowserSSE                       bool
+	BrowserWebSocket                 bool
 }
 
 type milestoneJWT struct {
@@ -32,6 +34,7 @@ type milestoneJWT struct {
 	JWKSURL          string `json:"jwks_url,omitempty"`
 	PublisherGrantID string `json:"publisher_grant_id,omitempty"`
 	BrowserSSE       bool   `json:"browser_sse,omitempty"`
+	BrowserWebSocket bool   `json:"browser_websocket,omitempty"`
 }
 
 func (c milestoneJWT) issuerPlan(caFile string) IssuerPlan {

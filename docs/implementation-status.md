@@ -1,23 +1,23 @@
 # Статус реализации Outgate
 
-Обновлено: 2026-12-23. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
+Обновлено: 2026-12-24. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
 
 ## Точка продолжения
 
-- **Задача:** опубликовать квоту публичных SSE в SDK, подключить её в service-template и подтвердить `429`, освобождение слота и независимость сессий через публичный HTTPS.
-- **Результат:** SDK `42a807c` опубликован в `main`. Service-template закрепляет эту ревизию и допускает два потока на проверенные `issuer` и `sid` при общем лимите восемь на экземпляр. На одном публичном HTTPS/HTTP/2-соединении третий поток той же сессии получил `429` с `Retry-After: 1`. После закрытия одного потока новый запрос той же сессии снова получил heartbeat. Другая сессия продолжала получать события при исчерпании квоты и после точечного mTLS-отзыва.
-- **Незавершённое:** production launcher, WebSocket/Hijack, native Windows приёмка и запуск из браузера.
-- **Проверки:** Linux `--browser-sse` с реальными процессами, HTTPS→reverse QUIC/HTTP3 и 120-секундным recovery, gateway full (18), SDK full (11), пять целевых SDK race-прогонов reverse HTTP/3 и Windows/amd64 build/test compile. Service-template race/vet, module integrity, Linux/Windows compiled SBOM, MIT notice, govulncheck и Windows/amd64 build/test compile. SDK-тест проверяет удержание слота после reset, разные `jti` одной сессии и одинаковый `sid` у разных issuer.
-- **Блокеры:** native Windows и браузерная проверка требуют соответствующих сред.
-- **Следующий шаг:** связать сессионную авторизацию с жизненным циклом WebSocket/Hijack и проверить удержание слота после возврата обработчика.
+- **Задача.** Подключить публичный HTTPS WebSocket Upgrade к внутреннему QUIC CONNECT и проверить жизненный цикл сессии на двухпроцессном стенде.
+- **Результат.** `-browser-websocket` открывает точный маршрут `/protected/socket` с проверкой Origin, JWT и роли. Gateway закрепляет выбранный маршрут за активной QUIC-сессией. Сервис завершает handshake через Gorilla WebSocket и возвращает управление SDK, а эхо-цикл продолжает обмен кадрами. Два соединения удерживают квоту после возврата обработчиков. Третье получает `429` с `Retry-After: 1`. После закрытия одного соединения новое занимает его слот. mTLS-отзыв закрывает оба активных соединения выбранного `sid`, повторный Upgrade получает `403`, соседняя сессия продолжает обмен.
+- **Незавершённое.** WSS, программируемые production-параметры публичного WebSocket, приёмка drain с активными WebSocket, нативная Windows приёмка и запуск из браузера.
+- **Проверки.** Двухпроцессный HTTPS/HTTP/1.1 → reverse HTTP/3 CONNECT на Linux с реальным 120-секундным recovery и регрессия HTTPS/HTTP/2 SSE. SDK full (11), gateway full (18), шаблон race/vet, module integrity, Linux/Windows SBOM и govulncheck. Windows/amd64 build и test compile выполнены для затронутых модулей.
+- **Блокеры.** Нативная Windows и браузерная приёмка требуют соответствующих сред.
+- **Следующий шаг.** Проверить общий graceful drain с активным WebSocket и принудительное закрытие по дедлайну на двухпроцессном стенде.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса | HTTPS E2E квоты и освобождения слота | `v0.0.0-20261213094659-06f7c54fa6c6` |
-| SDK | `42a807c` | Квота на проверенную пару `issuer + sid` для публичного SSE | — |
-| Service template | `3b2c768` | Опубликованный SDK pin и квота публичных SSE на сессию | `v0.0.0-20261223073701-42a807c6b68e` |
+| Gateway | Коммит с этой редакцией статуса | Публичный WebSocket Upgrade через QUIC CONNECT и двухпроцессная проверка | `v0.0.0-20261224102443-784cb2198868` |
+| SDK | `784cb21` | Сессионная квота WebSocket и внутренний QUIC CONNECT | — |
+| Service template | `823ad85` | Эхо-маршрут WebSocket и общая сессионная квота | `v0.0.0-20261224102443-784cb2198868` |
 
 SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
@@ -35,20 +35,20 @@ SDK и template хранятся в отдельных репозиториях.
 - **3:** есть связанная реализация и компонентные/интеграционные тесты; остаются обязательные функции или приёмка.
 - **4:** полный обязательный объём направления подтверждён соответствующей приёмкой на целевых профилях.
 
-Формула: `sum(вес × балл / 4)`. Веса в сумме дают 100. Public ingress получает 2 за подключение обеих веток доставки к одному прикладному обработчику в ограниченном CLI-профиле. Текущий результат `201 / 4 = 50,25`, округлённо 50. Балл 4 требует полной приёмки.
+Формула `sum(вес × балл / 4)`. Веса в сумме дают 100. Public ingress и WebSocket получают по 2 за рабочие сквозные ветки в ограниченном CLI-профиле. Текущий результат `208 / 4 = 52`. Балл 4 требует полной приёмки.
 
 | Направление | Вес | Балл | Основание и остаток |
 | --- | ---: | ---: | --- |
 | Контракты и совместимость | 10 | 3 | Schemas, golden corpus, validators, историческая контрактная приёмка. Нет полного live Admin API и релизной совместимости; см. [матрицу](acceptance-matrix.md), [compatibility](compatibility.md). |
-| QUIC и lifecycle | 15 | 3 | Реальный HTTP/3, admission, reconnect, readiness, drain, quotas; [runtime](../internal/transport/quictunnel/runtime.go), [межмодульные тесты](../internal/transport/quictunnel/driver_test.go). Не закрыты WebSocket/Hijacker и полная платформенная приёмка. |
+| QUIC и lifecycle | 15 | 3 | HTTP/3, admission, reconnect, readiness, drain, quotas и WebSocket CONNECT. Остаются приёмка drain с открытыми WebSocket и полная платформенная приёмка. [Runtime](../internal/transport/quictunnel/runtime.go) · [Межмодульные тесты](../internal/transport/quictunnel/driver_test.go) |
 | WSS | 8 | 1 | Wire codecs и state machine в SDK; [контракт](protocol.md). Готового socket adapter и сквозного WSS path нет; см. [SDK README](https://github.com/solodyagin/outgate-sdk/blob/896f1e4d5d8b5b9afbe6c13e209fef9d181a1f6f/README.md). |
-| WebSocket | 7 | 1 | Контракт, framing/state и QUIC spike internal CONNECT. Нет законченного Upgrade/Hijacker bridge для прикладных handlers на обоих транспортных путях. |
+| WebSocket | 7 | 2 | Публичный HTTPS Upgrade через QUIC CONNECT предоставляет Gorilla WebSocket виртуальный HTTP/1.1 и `Hijacker` с сессионной квотой. Остаются WSS, матрица совместимости прикладных библиотек и полная приёмка. |
 | Identity, credentials и межсервисные вызовы | 12 | 3 | mTLS, signed delivery, replay, managed issuer, durable revocations, renewal, discovery; [servicecall](../internal/servicecall/README.md), [renewal tests](../internal/servicecall/security_renewal_test.go). Не завершены полный запуск providers, reload и production-приёмка. |
 | Реестр, rollout, mounts и failover | 8 | 3 | Registry models, snapshots, durable registration publication, mount rewrite; [registry](../internal/registry/README.md), [mount tests](../internal/servicecall/mount_test.go). Admin mutation publication и полная failover/rollout приёмка остаются. |
 | Admin API, аудит и управление | 10 | 1 | OpenAPI и durable mutation/operation/outbox primitives; [Admin contract](admin-openapi.yaml), [control state](../internal/controlstate/README.md). Нет законченного management listener/RBAC/операций и внешнего аудита. |
 | Admin Web / BFF | 7 | 0 | Есть [schema конфигурации](admin-web.schema.json). Рабочая веб-консоль, OIDC/BFF и редактор прав в исходниках не обнаружены. |
 | Хранилища и recovery | 8 | 2 | SQLite control/replay/revocations, migrations и recovery fences; [control state](../internal/controlstate/README.md). Обязательные PostgreSQL adapters, offline migration между backend и общий suite не завершены. |
-| Публичный ingress и browser integration | 5 | 2 | HTTPS→QUIC, SPA и browser policy tests. [Loopback-профиль](public-http-milestone.md) использует durable credential/replay sources и поддерживает защищённый SSE с отзывом. Внешний strip, сессионный контроль WebSocket, public quotas и trusted proxies остаются. |
+| Публичный ingress и browser integration | 5 | 2 | [Loopback-профиль](public-http-milestone.md) поддерживает HTTPS→QUIC, защищённые SSE и WebSocket с квотой и отзывом. Остаются внешний strip, остальные публичные квоты, trusted proxies и браузерная приёмка. |
 | Launcher, service-template и стенд | 5 | 2 | [Стенд](public-http-milestone.md) с явным provisioning поддерживает public-only и смешанный профили. Общий YAML launcher, JWT bootstrap и production acceptance остаются. |
 | Эксплуатация, платформы и release acceptance | 5 | 1 | Есть CI definitions Linux/Windows и исторические native milestones. Не подтверждены текущая полная двухплатформенная приёмка, нагрузочные цели, metrics/audit wiring, runbooks и release artifacts; [критерии](acceptance-matrix.md). |
 

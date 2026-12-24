@@ -179,7 +179,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny(w, r, http.StatusBadRequest)
 		return
 	}
-	if r.Method == http.MethodConnect || r.Method == http.MethodTrace || r.Header.Get("Upgrade") != "" || r.Header.Get("Service-Worker") != "" {
+	websocket := h.browser != nil && h.browser.websocket[path] != ""
+	if r.Method == http.MethodConnect || r.Method == http.MethodTrace || (!websocket && r.Header.Get("Upgrade") != "") || r.Header.Get("Service-Worker") != "" {
 		deny(w, r, http.StatusForbidden)
 		return
 	}
@@ -221,7 +222,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Header.Set("X-Request-ID", id)
 	if decision.Upstream {
-		if h.browser != nil && h.browser.sse[path] != "" {
+		if websocket || h.browser != nil && h.browser.sse[path] != "" {
 			deny(w, r, http.StatusServiceUnavailable)
 			return
 		}
@@ -242,6 +243,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route registry.Decision, path string) {
 	rawURI := r.RequestURI
+	websocketService := h.browser.websocket[path]
+	if websocketService != "" && !h.browser.allowWebSocket(r, route, path, websocketService) {
+		deny(w, r, http.StatusForbidden)
+		return
+	}
 	service, isSSE := h.browser.sse[path]
 	allowSSE := isSSE && service == route.ServiceID && path == route.Prefix && r.Method == http.MethodGet
 	if isSSE {
@@ -273,7 +279,7 @@ func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route regi
 		deny(w, r, http.StatusServiceUnavailable)
 		return
 	}
-	proxy, err := servicecall.NewHTTPForwarder(h.config.HTTP, tunnel, func(pr *httputil.ProxyRequest) {
+	rewrite := func(pr *httputil.ProxyRequest) {
 		pr.Out.URL.Scheme, pr.Out.URL.Host = "https", pr.In.Host
 		pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 		pr.Out.Header.Set("X-Request-ID", pr.In.Header.Get("X-Request-ID"))
@@ -281,14 +287,20 @@ func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route regi
 		pr.Out.Header.Set("X-Tunnel-Instance", instance.InstanceID)
 		pr.Out.Header.Set("X-Tunnel-Version", instance.Version)
 		pr.SetXForwarded()
-	}, func(response *http.Response) error {
+	}
+	modify := func(response *http.Response) error {
 		if instance.RewriteMountHeaders {
 			if err := servicecall.RewriteMountResponse(route.Prefix, rawURI, response); err != nil {
 				return err
 			}
 		}
 		return h.browser.response(response, route, r.Host, rawURI, allowSSE)
-	})
+	}
+	if websocketService != "" {
+		serveWebSocket(w, r, tunnel, rewrite, modify)
+		return
+	}
+	proxy, err := servicecall.NewHTTPForwarder(h.config.HTTP, tunnel, rewrite, modify)
 	if err != nil {
 		deny(w, r, http.StatusServiceUnavailable)
 		return

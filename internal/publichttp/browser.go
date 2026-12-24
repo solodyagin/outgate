@@ -23,6 +23,8 @@ type BrowserConfig struct {
 	CookiePolicies map[string]CookiePolicy `json:"cookie_policies"`
 	// SSEPaths binds exact tunnel paths to service IDs with session-aware delivery.
 	SSEPaths map[string]string `json:"-"`
+	// WebSocketPaths binds exact upgrade paths to their service IDs.
+	WebSocketPaths map[string]string `json:"-"`
 }
 
 type CookiePolicy struct {
@@ -32,10 +34,11 @@ type CookiePolicy struct {
 }
 
 type browserPolicy struct {
-	origins map[string]bool
-	inline  map[string]bool
-	cookies map[string]ownedCookie
-	sse     map[string]string
+	origins   map[string]bool
+	inline    map[string]bool
+	cookies   map[string]ownedCookie
+	sse       map[string]string
+	websocket map[string]string
 }
 
 type ownedCookie struct {
@@ -56,6 +59,13 @@ func newBrowserPolicy(c BrowserConfig) (*browserPolicy, error) {
 			return nil, ErrConfig
 		}
 		p.sse[path] = service
+	}
+	p.websocket = make(map[string]string, len(c.WebSocketPaths))
+	for path, service := range c.WebSocketPaths {
+		if normalized, err := v1.NormalizePrefix(path); err != nil || normalized != path || path == "/" || !peeridentity.ValidID(service, 64) || p.sse[path] != "" {
+			return nil, ErrConfig
+		}
+		p.websocket[path] = service
 	}
 	for _, origin := range c.AllowedOrigins {
 		u, err := url.Parse(origin)
@@ -161,7 +171,7 @@ func (p *browserPolicy) response(r *http.Response, route registry.Decision, host
 	if r.Header == nil {
 		r.Header = make(http.Header)
 	}
-	if route.Prefix != "/" {
+	if route.Prefix != "/" && r.StatusCode != http.StatusSwitchingProtocols {
 		r.Header.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		if media == "text/event-stream" {
 			r.Header.Set("Cache-Control", "no-store")

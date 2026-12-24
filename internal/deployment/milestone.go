@@ -49,13 +49,20 @@ type MilestoneInstallation struct {
 }
 
 func (c MilestoneInstallation) paths() []string {
-	if c.JWT != nil && c.JWT.BrowserSSE {
-		return []string{"/hello", "/protected", milestoneBrowserEvents}
+	paths := []string{"/hello"}
+	if c.Profile != protectedMilestoneProfile {
+		return paths
 	}
-	if c.Profile == protectedMilestoneProfile {
-		return []string{"/hello", "/protected"}
+	paths = append(paths, "/protected")
+	if c.JWT != nil {
+		if c.JWT.BrowserSSE {
+			paths = append(paths, milestoneBrowserEvents)
+		}
+		if c.JWT.BrowserWebSocket {
+			paths = append(paths, milestoneBrowserSocket)
+		}
 	}
-	return []string{"/hello"}
+	return paths
 }
 
 func loopbackAddress(address string) bool {
@@ -133,6 +140,12 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 		if c.JWT.BrowserSSE {
 			expected++
 			if jwtFields["browser_sse"] == nil {
+				return c, "", ErrMilestone
+			}
+		}
+		if c.JWT.BrowserWebSocket {
+			expected++
+			if jwtFields["browser_websocket"] == nil {
 				return c, "", ErrMilestone
 			}
 		}
@@ -293,6 +306,9 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 	if c.JWT != nil && c.JWT.BrowserSSE {
 		browser.SSEPaths = map[string]string{milestoneBrowserEvents: "demo"}
 	}
+	if c.JWT != nil && c.JWT.BrowserWebSocket {
+		browser.WebSocketPaths = map[string]string{milestoneBrowserSocket: "demo"}
+	}
 	public, err := runtime.NewPublicFrontend(publichttp.Config{Addr: c.HTTPS, Certificate: pair.Certificate, CertificateUntil: until, Authorities: []string{c.HTTPS}, Upstream: "https://127.0.0.1:1", UpstreamRoots: roots, UpstreamRootsUntil: until, FrontendCSP: "script-src 'self'; connect-src 'self'; frame-ancestors 'none'", ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32768, MaxHeaderFields: 100, MaxRequestLineBytes: 8192, Browser: browser})
 	if err != nil {
 		return err
@@ -301,7 +317,8 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 	paths := c.paths()
 	original := public.Handler
 	public.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !slices.Contains(paths, r.URL.Path) || r.Method != "GET" || r.Header.Get("Upgrade") != "" {
+		if !slices.Contains(paths, r.URL.Path) || r.Method != "GET" ||
+			(r.Header.Get("Upgrade") != "" && r.URL.Path != milestoneBrowserSocket) {
 			http.NotFound(w, r)
 			return
 		}

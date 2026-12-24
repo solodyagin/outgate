@@ -332,6 +332,14 @@ func (s *BoundSession) SetSecurity(ready bool, deadline time.Time) error {
 func (s *BoundSession) Revoke() { s.stop(sessionstate.ErrSecurity) }
 
 func (s *BoundSession) RoundTrip(req *http.Request) (*http.Response, error) {
+	return s.roundTrip(req, s.raw.requests.RoundTripWithCompletion)
+}
+
+func (s *BoundSession) RoundTripWebSocket(req *http.Request) (*http.Response, error) {
+	return s.roundTrip(req, s.raw.requests.RoundTripWebSocketWithCompletion)
+}
+
+func (s *BoundSession) roundTrip(req *http.Request, send func(*http.Request, func()) (*http.Response, error)) (*http.Response, error) {
 	fail := func(err error) (*http.Response, error) {
 		if req != nil && req.Body != nil {
 			_ = req.Body.Close()
@@ -366,7 +374,7 @@ func (s *BoundSession) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	s.requests.Add(1)
 	s.mu.Unlock()
-	return s.raw.requests.RoundTripWithCompletion(req, func() {
+	return send(req, func() {
 		s.mu.Lock()
 		effect, err := s.model.CompleteNative(lease, time.Now())
 		s.requests.Done()

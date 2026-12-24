@@ -31,8 +31,9 @@ def main():
     lifecycle.add_argument("--revocations", action="store_true", help="publish a session revoke and restart the protected profile")
     lifecycle.add_argument("--managed-jwks", action="store_true", help="rotate the HTTPS delegation JWKS")
     lifecycle.add_argument("--browser-sse", action="store_true", help="check public browser SSE quotas, cleanup and revocation")
+    lifecycle.add_argument("--browser-websocket", action="store_true", help="check public WebSocket quotas, cleanup and revocation")
     args = parser.parse_args()
-    if args.revocations or args.managed_jwks or args.browser_sse:
+    if args.revocations or args.managed_jwks or args.browser_sse or args.browser_websocket:
         if args.mixed:
             parser.error("issuer lifecycle checks require the protected profile")
         args.protected = True
@@ -100,10 +101,12 @@ def main():
                               "-jwt-jwks-ca", str(keys / "jwks-ca.pem")]
             else:
                 provision += ["-jwt-delegation-key", str(keys / "delegation.pem")]
-        if args.revocations or args.browser_sse:
+        if args.revocations or args.browser_sse or args.browser_websocket:
             provision += ["-issuer-publisher-binary", str(caller_bin)]
         if args.browser_sse:
             provision += ["-browser-sse"]
+        if args.browser_websocket:
+            provision += ["-browser-websocket"]
         subprocess.run(provision, check=True, capture_output=True)
         assert subprocess.run(provision, capture_output=True).returncode != 0, "provision overwrote installation"
         for binary in (gateway_bin, service_bin):
@@ -183,8 +186,11 @@ def main():
             try:
                 running = start_pair()
                 assert request("/unknown")[0] == 404
+                assert request(headers={"Connection": "Upgrade", "Upgrade": "websocket"})[0] == 404, "ordinary route accepted Upgrade"
                 if not args.browser_sse:
                     assert request("/protected/events")[0] == 404, "browser SSE enabled by default"
+                if not args.browser_websocket:
+                    assert request("/protected/socket")[0] == 404, "browser WebSocket enabled by default"
                 print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
                 if args.mixed or args.protected:
                     assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
@@ -214,6 +220,9 @@ def main():
                 if args.browser_sse:
                     subprocess.run([str(caller_bin), "browser-sse", str(installation), public, str(keys)], env=env, check=True, timeout=40)
                     print("PASS HTTPS SSE quota 429, slot reuse, targeted session revoke and surviving sibling stream", flush=True)
+                if args.browser_websocket:
+                    subprocess.run([str(caller_bin), "browser-websocket", str(installation), public, str(keys)], env=env, check=True, timeout=40)
+                    print("PASS HTTPS WebSocket Upgrade -> QUIC CONNECT, post-handler quota 429, slot reuse and targeted session revoke", flush=True)
                 stop_pair(running)
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:
