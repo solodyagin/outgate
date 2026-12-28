@@ -30,6 +30,22 @@ python3 -B tests/check.py full --plan
 - Privacy scanner читает tracked файлы. Новые файлы отдельно просмотрите до добавления в Git; `full` сам не добавляет их в index. После staging scanner охватывает и их. Он ищет распространённые домашние пути, а не все персональные данные.
 - Успешный прогон не нужно повторять без новых изменений, failures или неразрешённой неопределённости. В ответе достаточно области, результата и существенных ограничений; полные логи остаются для диагностики.
 
+## Смешанная маршрутизация QUIC и WSS
+
+```bash
+GOWORK=off go test -race -v -tags=outgate_acceptance ./internal/transport/quictunnel -run '^TestMixedTransportRoundRobinAndSlowWSS$'
+```
+
+Этот Linux-прогон использует loopback QUIC, WSS с mTLS и SQLite со штатным 120-секундным окном восстановления. Он проверяет round-robin двух реплик одного сервиса, доставку SSE и прогресс управляющего канала при исчерпанном окне соседнего WSS-ответа, очистку после отмены и доступность маршрута после отключения WSS. Запускайте его отдельно от быстрого набора `full`.
+
+Для проверки автоматического переподключения клиента из соседнего checkout service-template:
+
+```bash
+GOWORK=off go test -race -v -tags=outgate_acceptance ./internal/transport/quictunnel -run '^TestMixedTransportWSSReconnect$'
+```
+
+Для другого расположения шаблона задайте `OUTGATE_TEMPLATE_CHECKOUT`. Прогон собирает тестовый процесс из шаблона и дополнительно проверяет резкий обрыв TCP, работу маршрута через QUIC во время повторного Upgrade и возврат той же WSS-реплики в round-robin с новым session handle.
+
 ## Обязательные правила и прямые команды
 
 - Из корня: `python3 tests/fixtures/protocol/v1/verify.py`.

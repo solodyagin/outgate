@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,11 @@ func runtimeFixtureConfig(t *testing.T) *runtimeFixture {
 
 func runtimeFixtureServerTTL(t *testing.T, serverTTL time.Duration) *runtimeFixture {
 	t.Helper()
+	return runtimeFixtures(t, serverTTL, 1)[0]
+}
+
+func runtimeFixtures(t *testing.T, serverTTL time.Duration, replicas int) []*runtimeFixture {
+	t.Helper()
 	reg, _ := Fixtures(t, true)
 	reg.ProtocolMinor = 1
 	reg.Capabilities = append(reg.Capabilities, "credential_generation")
@@ -60,13 +66,13 @@ func runtimeFixtureServerTTL(t *testing.T, serverTTL time.Duration) *runtimeFixt
 	must(t, err)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	cert := func(serial int64, client bool) tls.Certificate {
+	cert := func(serial int64, instance string) tls.Certificate {
 		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		must(t, err)
 		leaf := &x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature}
-		if client {
+		if instance != "" {
 			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-			leaf.URIs = []*url.URL{{Scheme: "spiffe", Host: "outgate.test", Path: "/service/" + reg.ServiceID + "/instance/" + reg.InstanceID}}
+			leaf.URIs = []*url.URL{{Scheme: "spiffe", Host: "outgate.test", Path: "/service/" + reg.ServiceID + "/instance/" + instance}}
 		} else {
 			leaf.NotAfter = time.Now().Add(serverTTL)
 			leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
@@ -76,7 +82,7 @@ func runtimeFixtureServerTTL(t *testing.T, serverTTL time.Duration) *runtimeFixt
 		must(t, err)
 		return tls.Certificate{Certificate: [][]byte{der, caDER}, PrivateKey: leafKey}
 	}
-	server, client := cert(2, false), cert(3, true)
+	server := cert(2, "")
 	control := controlstate.Config{Path: filepath.Join(t.TempDir(), "control.db"), Epoch: [32]byte{3}, Services: map[string][]string{reg.ServiceID: reg.Paths}}
 	must(t, controlstate.Initialize(t.Context(), control))
 	store, err := controlstate.Open(t.Context(), control)
@@ -86,24 +92,40 @@ func runtimeFixtureServerTTL(t *testing.T, serverTTL time.Duration) *runtimeFixt
 		must(t, err)
 		return controlstate.Change{OperationID: id.String(), Actor: "operator", ExpectedRevision: revision, Reason: "QUIC runtime acceptance"}
 	}
-	clientLeaf, err := x509.ParseCertificate(client.Certificate[0])
-	must(t, err)
-	spki := sha256.Sum256(clientLeaf.RawSubjectPublicKeyInfo)
-	issued, err := store.IssueGrant(t.Context(), change(1), controlstate.GrantBinding{ServiceID: reg.ServiceID, InstanceID: reg.InstanceID, Version: reg.Version, Paths: reg.Paths, Mounts: reg.Mounts, PathMode: reg.PathMode, RewriteMountHeaders: reg.RewriteMountHeaders, SPKI: hex.EncodeToString(spki[:]), ArtifactDigest: "sha256:" + strings.Repeat("a", 64), ExpiresAt: time.Now().Add(10 * time.Minute), CredentialGeneration: 7})
-	must(t, err)
+	fixtures := make([]*runtimeFixture, 0, replicas)
+	for i := range replicas {
+		replica := reg
+		if i > 0 {
+			replica.InstanceID += "-" + strconv.Itoa(i+1)
+		}
+		client := cert(int64(i)+3, replica.InstanceID)
+		clientLeaf, err := x509.ParseCertificate(client.Certificate[0])
+		must(t, err)
+		spki := sha256.Sum256(clientLeaf.RawSubjectPublicKeyInfo)
+		issued, err := store.IssueGrant(t.Context(), change(uint64(i)+1), controlstate.GrantBinding{ServiceID: replica.ServiceID, InstanceID: replica.InstanceID, Version: replica.Version, Paths: replica.Paths, Mounts: replica.Mounts, PathMode: replica.PathMode, RewriteMountHeaders: replica.RewriteMountHeaders, SPKI: hex.EncodeToString(spki[:]), ArtifactDigest: "sha256:" + strings.Repeat("a", 64), ExpiresAt: time.Now().Add(10 * time.Minute), CredentialGeneration: 7})
+		must(t, err)
+		fixtures = append(fixtures, &runtimeFixture{
+			client: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{client}, NextProtos: []string{v1.QUICALPN}, ServerName: "127.0.0.1"},
+			reg:    replica, credential: issued.DeploymentGrant,
+		})
+	}
 	registryConfig := registry.Config{Services: map[string]registry.ServiceConfig{reg.ServiceID: {AllowedPaths: reg.Paths, Rollout: registry.Rollout{Stable: reg.Version}}}}
 	routes, err := registry.New(registryConfig)
 	must(t, err)
 	data, err := routes.MarshalSnapshot()
 	must(t, err)
-	_, err = store.CommitRegistry(t.Context(), change(2), registryConfig, data, nil)
+	_, err = store.CommitRegistry(t.Context(), change(uint64(replicas)+1), registryConfig, data, nil)
 	must(t, err)
 	must(t, store.Close())
 	replayConfig := replay.SQLiteConfig{Path: filepath.Join(t.TempDir(), "gateway-replay.db"), Namespace: "outgate:gateway", Epoch: [32]byte{4}, Capacity: 200, CallerCapacity: 100, AdmittedRPS: 1}
 	must(t, replay.InitializeSQLite(t.Context(), replayConfig))
 	policy := registrationPolicy(t)
 	limits := RuntimeLimits{MaxConnections: 4, ConnectionsPerIP: 4, MaxHandshakes: 2, HandshakesPerIP: 2, BufferBytes: 128 << 20, BufferBytesPerService: 64 << 20, ConnectionOverheadBytes: 65536, StreamReceiveWindow: 32768, ConnectionReceiveWindow: 131072}
-	return &runtimeFixture{config: SQLiteRuntimeConfig{Control: control, Registry: registryConfig, MinimumControlRevision: 3, Replay: replayConfig, Certificate: server, ClientRoots: roots, Admission: DurableAdmissionConfig{TrustDomain: "outgate.test", Limits: RegistrationLimits{PerServicePerMinute: 30, PerIPPerMinute: 10, MaxTrackedIPs: 10, MaxConcurrent: 2}, Policy: policy, Bound: BoundOptions{TickInterval: time.Millisecond}}}, limits: limits, client: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{client}, NextProtos: []string{v1.QUICALPN}, ServerName: "127.0.0.1"}, reg: reg, credential: issued.DeploymentGrant}
+	for _, fixture := range fixtures {
+		fixture.config = SQLiteRuntimeConfig{Control: control, Registry: registryConfig, MinimumControlRevision: uint64(replicas) + 2, Replay: replayConfig, Certificate: server, ClientRoots: roots, Admission: DurableAdmissionConfig{TrustDomain: "outgate.test", Limits: RegistrationLimits{PerServicePerMinute: 30, PerIPPerMinute: 10, MaxTrackedIPs: 10, MaxConcurrent: 2}, Policy: policy, Bound: BoundOptions{TickInterval: time.Millisecond}}}
+		fixture.limits = limits
+	}
+	return fixtures
 }
 
 func startRuntime(t *testing.T, f *runtimeFixture) (*SQLiteRuntime, net.PacketConn, <-chan error) {
