@@ -37,7 +37,9 @@ func main() {
 		case os.Args[1] == "browser-websocket" && len(os.Args) == 5:
 			err = exerciseBrowserWebSocket(os.Args[2], os.Args[3], os.Args[4])
 		case os.Args[1] == "websocket-drain" && len(os.Args) == 5:
-			err = exerciseWebSocketDrain(os.Args[2], os.Args[3], os.Args[4])
+			err = exerciseWebSocketDrain(os.Args[2], os.Args[3], os.Args[4], false)
+		case os.Args[1] == "websocket-drain" && len(os.Args) == 6 && os.Args[5] == "revoke":
+			err = exerciseWebSocketDrain(os.Args[2], os.Args[3], os.Args[4], true)
 		default:
 			err = fmt.Errorf("invalid issuer fixture command")
 		}

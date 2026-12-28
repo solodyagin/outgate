@@ -1,25 +1,25 @@
 # Статус реализации Outgate
 
-Обновлено: 2026-12-24. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
+Обновлено: 2026-12-28. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
 
 ## Точка продолжения
 
-- **Задача.** Проверить graceful drain публичных WebSocket при остановке шлюза на двухпроцессном HTTPS-стенде.
-- **Результат.** После `SIGTERM` шлюз отвечает `503` на новые публичные Upgrade. Два WebSocket одной сессии остаются открыты и обмениваются кадрами по QUIC CONNECT в течение штатного 30-секундного окна. По истечении окна шлюз отменяет проксирование, закрывает hijacked-соединения и ждёт очистки публичных обработчиков и QUIC. При завершении SDK шаблон проверяет, что в пуле осталось ноль активных слотов.
-- **Незавершённое.** WSS, программируемые production-параметры публичного WebSocket, приёмка остановки со стороны сервиса при открытых WebSocket, нативная Windows приёмка и запуск из браузера.
-- **Проверки.** `--websocket-drain` и регрессия `--browser-websocket` на Linux с реальным 120-секундным recovery. Gateway full (18), шаблон race/vet и compiled SBOM Linux, Windows/amd64 build и test compile затронутых пакетов. SDK использует проверенную ревизию `784cb21`.
+- **Задача.** Проверить отзыв публичной WebSocket-сессии во время drain сервиса, опубликовать SDK и обновить зависимости.
+- **Результат.** После `SIGTERM` новые Upgrade получают `503`. Тестовый issuer публикует mTLS-отзыв одного `sid` примерно через шесть секунд после начала drain. Оба WebSocket этого `sid` закрываются в течение восьми секунд после публикации. WebSocket другой сессии обменивается кадрами до общего 30-секундного дедлайна. Сервис подтверждает ноль занятых слотов после остановки. SDK `e019267` опубликован в `main`; основной шлюз, его тестовый модуль и шаблон закрепляют эту ревизию.
+- **Незавершённое.** WSS, production-параметры публичного WebSocket, нативная Windows приёмка и запуск из браузера.
+- **Проверки.** Linux HTTPS E2E `--websocket-service-drain-revoke` прошёл сначала с локальным, затем с опубликованным SDK при `GOWORK=off` и штатном 120-секундном recovery. Gateway full (18), SDK full (11), шаблон race/vet, module integrity и SBOM. Windows/amd64 кросс-сборка и проверка SBOM зависимых модулей прошли.
 - **Блокеры.** Нативная Windows и браузерная приёмка требуют соответствующих сред.
-- **Следующий шаг.** Проверить drain открытых WebSocket при остановке со стороны сервиса с обновлением допусков до дедлайна.
+- **Следующий шаг.** Продолжить реализацию транспорта WSS и проверить общие сценарии WebSocket на обоих транспортах.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса | Drain открытых WebSocket на двухпроцессном HTTPS-стенде | `v0.0.0-20261224102443-784cb2198868` |
-| SDK | `784cb21` | Сессионная квота WebSocket и внутренний QUIC CONNECT | — |
-| Service template | `5be9676` | Проверка освобождения сессионных слотов после остановки | `v0.0.0-20261224102443-784cb2198868` |
+| Gateway | Коммит с этой редакцией статуса | Двухпроцессная проверка отзыва сессии во время drain | `v0.0.0-20261228075102-e01926791ebf` |
+| SDK | `e019267` | Продление допуска при drain в исходном QUIC-транспорте | — |
+| Service template | `6a67f74` | Проверки допуска до завершения SDK | `v0.0.0-20261228075102-e01926791ebf` |
 
-SDK и template хранятся в отдельных репозиториях. Проверки gateway и template использовали закреплённые версии SDK с `GOWORK=off`, без local replace. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
+SDK и template хранятся в отдельных репозиториях. Опубликованная зависимость закреплена в `go.mod` шлюза и шаблона. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
 ## Оценка готовности
 
@@ -40,7 +40,7 @@ SDK и template хранятся в отдельных репозиториях.
 | Направление | Вес | Балл | Основание и остаток |
 | --- | ---: | ---: | --- |
 | Контракты и совместимость | 10 | 3 | Schemas, golden corpus, validators, историческая контрактная приёмка. Нет полного live Admin API и релизной совместимости; см. [матрицу](acceptance-matrix.md), [compatibility](compatibility.md). |
-| QUIC и lifecycle | 15 | 3 | HTTP/3, admission, reconnect, readiness, drain, quotas и WebSocket CONNECT. Проверен drain публичного WebSocket при остановке шлюза. Остаются остановка со стороны сервиса с открытыми WebSocket и полная платформенная приёмка. [Runtime](../internal/transport/quictunnel/runtime.go) · [Межмодульные тесты](../internal/transport/quictunnel/driver_test.go) |
+| QUIC и lifecycle | 15 | 3 | HTTP/3, admission, reconnect, readiness, drain, quotas и WebSocket CONNECT. Проверен drain публичного WebSocket при остановке шлюза и сервиса. Остаётся полная платформенная приёмка. [Runtime](../internal/transport/quictunnel/runtime.go) · [Межмодульные тесты](../internal/transport/quictunnel/driver_test.go) |
 | WSS | 8 | 1 | Wire codecs и state machine в SDK; [контракт](protocol.md). Готового socket adapter и сквозного WSS path нет; см. [SDK README](https://github.com/solodyagin/outgate-sdk/blob/896f1e4d5d8b5b9afbe6c13e209fef9d181a1f6f/README.md). |
 | WebSocket | 7 | 2 | Публичный HTTPS Upgrade через QUIC CONNECT предоставляет Gorilla WebSocket виртуальный HTTP/1.1 и `Hijacker` с сессионной квотой. Остаются WSS, матрица совместимости прикладных библиотек и полная приёмка. |
 | Identity, credentials и межсервисные вызовы | 12 | 3 | mTLS, signed delivery, replay, managed issuer, durable revocations, renewal, discovery; [servicecall](../internal/servicecall/README.md), [renewal tests](../internal/servicecall/security_renewal_test.go). Не завершены полный запуск providers, reload и production-приёмка. |

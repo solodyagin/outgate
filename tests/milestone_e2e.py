@@ -24,6 +24,7 @@ import urllib.request
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--template", type=Path)
+    parser.add_argument("--sdk-worktree", type=Path, help="build with a temporary workspace for an unpublished SDK checkout")
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--mixed", action="store_true")
     profiles.add_argument("--protected", action="store_true")
@@ -33,8 +34,12 @@ def main():
     lifecycle.add_argument("--browser-sse", action="store_true", help="check public browser SSE quotas, cleanup and revocation")
     lifecycle.add_argument("--browser-websocket", action="store_true", help="check public WebSocket quotas, cleanup and revocation")
     lifecycle.add_argument("--websocket-drain", action="store_true", help="drain the gateway with two active public WebSockets")
+    lifecycle.add_argument("--websocket-service-drain", action="store_true", help="drain the service with two active public WebSockets")
+    lifecycle.add_argument("--websocket-service-drain-revoke", action="store_true", help="revoke one WebSocket session while the service is draining")
     args = parser.parse_args()
-    if args.revocations or args.managed_jwks or args.browser_sse or args.browser_websocket or args.websocket_drain:
+    service_drain = args.websocket_service_drain or args.websocket_service_drain_revoke
+    websocket_drain = args.websocket_drain or service_drain
+    if args.revocations or args.managed_jwks or args.browser_sse or args.browser_websocket or websocket_drain:
         if args.mixed:
             parser.error("issuer lifecycle checks require the protected profile")
         args.protected = True
@@ -44,6 +49,12 @@ def main():
     processes = []
     with tempfile.TemporaryDirectory(prefix="outgate-milestone-") as temporary, ExitStack() as cleanup:
         work = Path(temporary)
+        if args.sdk_worktree is not None:
+            subprocess.run(
+                ["go", "work", "init", str(gateway), str(template), str(args.sdk_worktree.resolve())],
+                cwd=work, env=env, check=True,
+            )
+            env["GOWORK"] = str(work / "go.work")
         suffix = ".exe" if os.name == "nt" else ""
         gateway_bin, service_bin = work / ("outgate"+suffix), work / ("service"+suffix)
         for root, command, output in [(gateway, "./cmd/outgate", gateway_bin), (template, "./cmd/service", service_bin)]:
@@ -102,11 +113,11 @@ def main():
                               "-jwt-jwks-ca", str(keys / "jwks-ca.pem")]
             else:
                 provision += ["-jwt-delegation-key", str(keys / "delegation.pem")]
-        if args.revocations or args.browser_sse or args.browser_websocket:
+        if args.revocations or args.browser_sse or args.browser_websocket or args.websocket_service_drain_revoke:
             provision += ["-issuer-publisher-binary", str(caller_bin)]
         if args.browser_sse:
             provision += ["-browser-sse"]
-        if args.browser_websocket or args.websocket_drain:
+        if args.browser_websocket or websocket_drain:
             provision += ["-browser-websocket"]
         subprocess.run(provision, check=True, capture_output=True)
         assert subprocess.run(provision, capture_output=True).returncode != 0, "provision overwrote installation"
@@ -190,7 +201,7 @@ def main():
                 assert request(headers={"Connection": "Upgrade", "Upgrade": "websocket"})[0] == 404, "ordinary route accepted Upgrade"
                 if not args.browser_sse:
                     assert request("/protected/events")[0] == 404, "browser SSE enabled by default"
-                if not (args.browser_websocket or args.websocket_drain):
+                if not (args.browser_websocket or websocket_drain):
                     assert request("/protected/socket")[0] == 404, "browser WebSocket enabled by default"
                 print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
                 if args.mixed or args.protected:
@@ -224,17 +235,27 @@ def main():
                 if args.browser_websocket:
                     subprocess.run([str(caller_bin), "browser-websocket", str(installation), public, str(keys)], env=env, check=True, timeout=40)
                     print("PASS HTTPS WebSocket Upgrade -> QUIC CONNECT, post-handler quota 429, slot reuse and targeted session revoke", flush=True)
-                if args.websocket_drain:
+                if websocket_drain:
                     command = [str(caller_bin), "websocket-drain", str(installation), public, str(keys)]
+                    if args.websocket_service_drain_revoke:
+                        command.append("revoke")
                     checker = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
                     processes.append(checker)
                     assert checker.stdout.readline() == "ready\n", "WebSocket client failed before drain"
-                    running[0].send_signal(signal.SIGTERM)
+                    drain_index = int(service_drain)
+                    running[drain_index].send_signal(signal.SIGTERM)
                     assert checker.communicate(input="drain\n", timeout=40)[0] == "", "unexpected drain client output"
                     assert checker.returncode == 0, "WebSocket drain checks failed"
-                    running[1].send_signal(signal.SIGTERM)
+                    if service_drain:
+                        assert running[1].wait(timeout=5) == 0, "service did not release its session slots"
+                        assert request()[0] == 503, "drained service used fallback"
+                        running[0].send_signal(signal.SIGTERM)
+                    else:
+                        running[1].send_signal(signal.SIGTERM)
                     assert running[0].wait(timeout=5) == 0, "gateway did not join forced drain cleanup"
                     assert running[1].wait(timeout=35) == 0, "service did not release its session slots"
+                    if args.websocket_service_drain_revoke:
+                        print("PASS mTLS revoke closes the selected session before the drain deadline; unrelated WebSocket survives until force", flush=True)
                     print("PASS new Upgrade returns 503, active WebSockets echo until the deadline, forced close and slot cleanup", flush=True)
                 else:
                     stop_pair(running)
