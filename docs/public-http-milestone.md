@@ -265,7 +265,7 @@ python3 -B tests/milestone_e2e.py --browser-sse --template ../outgate-service-te
 включить `GET /protected/socket`. Публичному HTTPS Upgrade нужны HTTP/1.1,
 точный `Origin` установки и access JWT с ролью `reader` в
 `Authorization: Bearer …`. Шлюз выбирает и проверяет один маршрут, затем
-открывает внутренний QUIC CONNECT. Сервис завершает прикладной handshake и
+открывает прикладной канал через QUIC CONNECT или WSS. Сервис завершает handshake и
 запускает эхо-цикл на открытом соединении после возврата HTTP-обработчика.
 
 SDK допускает до двух открытых потоков на пару `issuer` и `sid` и до восьми на
@@ -293,10 +293,10 @@ python3 -B tests/milestone_e2e.py --websocket-drain --template ../outgate-servic
 
 После штатного recovery клиент занимает оба слота сессии и посылает шлюзу
 `SIGTERM` через сценарий стенда. Новые публичные Upgrade получают `503`.
-Два уже открытых WebSocket продолжают обмен через QUIC CONNECT, пока действует
+Два уже открытых WebSocket продолжают обмен по туннелю, пока действует
 допуск сессии. Шлюз оставляет mTLS-источники допуска доступными в течение
 30-секундного окна. По его истечении шлюз принудительно закрывает оба
-соединения и дожидается завершения прокси и очистки QUIC. Шаблон сервиса при
+соединения и дожидается завершения прокси и очистки туннеля. Шаблон сервиса при
 остановке проверяет, что пул сессионных слотов опустел после завершения SDK.
 
 ### Остановка сервиса с открытыми WebSocket
@@ -330,5 +330,18 @@ python3 -B tests/milestone_e2e.py --websocket-service-drain-revoke \
 что оба его соединения закрываются в течение восьми секунд после публикации.
 WebSocket другой сессии продолжает обмен до общего 30-секундного дедлайна.
 Сервис проверяет, что после остановки ни один слот не остался занят.
+
+### Повторение сценариев на WSS
+
+Параметр `-wss` при provisioning защищённого профиля выбирает WSS на
+service HTTPS listener. Шлюз проверяет TLS identity и deployment grant до
+ответа `101`. Порт, пути и авторизация публичного клиента заданы тем же
+профилем, что и для QUIC.
+
+```bash
+python3 -B tests/milestone_e2e.py --transport wss --browser-websocket
+python3 -B tests/milestone_e2e.py --transport wss --websocket-drain
+python3 -B tests/milestone_e2e.py --transport wss --websocket-service-drain-revoke
+```
 
 Общий прогресс и точные результаты описаны в [статусе реализации](implementation-status.md).

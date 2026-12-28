@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real loopback HTTPS/QUIC/SQLite acceptance with the mandatory 120s barrier.
+"""Real loopback HTTPS/tunnel/SQLite acceptance with the mandatory 120s barrier.
 
 Uses separate gateway and template checkouts and published pins, with GOWORK=off.
 Binaries, credentials, databases and logs stay in a private temporary directory.
@@ -25,6 +25,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--template", type=Path)
     parser.add_argument("--sdk-worktree", type=Path, help="build with a temporary workspace for an unpublished SDK checkout")
+    parser.add_argument("--transport", choices=("quic", "wss"), default="quic")
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--mixed", action="store_true")
     profiles.add_argument("--protected", action="store_true")
@@ -43,6 +44,9 @@ def main():
         if args.mixed:
             parser.error("issuer lifecycle checks require the protected profile")
         args.protected = True
+    if args.transport == "wss" and not args.protected:
+        parser.error("the WSS milestone requires the protected profile")
+    carrier = "WSS" if args.transport == "wss" else "native QUIC/HTTP3"
     gateway = Path(__file__).resolve().parents[1]
     template = (args.template or gateway.parent / "outgate-service-template").resolve()
     env = dict(os.environ, GOWORK="off")
@@ -115,6 +119,8 @@ def main():
                 provision += ["-jwt-delegation-key", str(keys / "delegation.pem")]
         if args.revocations or args.browser_sse or args.browser_websocket or args.websocket_service_drain_revoke:
             provision += ["-issuer-publisher-binary", str(caller_bin)]
+        if args.transport == "wss":
+            provision += ["-wss"]
         if args.browser_sse:
             provision += ["-browser-sse"]
         if args.browser_websocket or websocket_drain:
@@ -203,7 +209,10 @@ def main():
                     assert request("/protected/events")[0] == 404, "browser SSE enabled by default"
                 if not (args.browser_websocket or websocket_drain):
                     assert request("/protected/socket")[0] == 404, "browser WebSocket enabled by default"
-                print("PASS HTTPS -> native QUIC/HTTP3 -> template handler; real recovery barrier", flush=True)
+                if args.transport == "wss":
+                    with (work / "service.log").open() as evidence:
+                        assert "service: WSS milestone ready" in evidence.read(4096)
+                print(f"PASS HTTPS -> {carrier} -> template handler; real recovery barrier", flush=True)
                 if args.mixed or args.protected:
                     assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
                     exercise = [str(caller_bin), str(installation), service]
@@ -215,7 +224,7 @@ def main():
                         rows = db.execute("SELECT leg, caller, key_id FROM replay_nonces").fetchall()
                     expected = 3 if args.protected else 1
                     assert rows == [("outgategateway", "caller", "recipient-1")] * expected, "unexpected recipient nonce commits"
-                    print("PASS mTLS caller -> signed QUIC/HTTP3 -> same handler; durable recipient nonce and refusals", flush=True)
+                    print(f"PASS mTLS caller -> signed {carrier} -> same handler; durable recipient nonce and refusals", flush=True)
                 if args.revocations:
                     check = [str(caller_bin), "revoked", str(installation), service, public, str(keys)]
                     subprocess.run([str(caller_bin), "publish", str(installation)], env=env, check=True, timeout=15)
@@ -234,7 +243,7 @@ def main():
                     print("PASS HTTPS SSE quota 429, slot reuse, targeted session revoke and surviving sibling stream", flush=True)
                 if args.browser_websocket:
                     subprocess.run([str(caller_bin), "browser-websocket", str(installation), public, str(keys)], env=env, check=True, timeout=40)
-                    print("PASS HTTPS WebSocket Upgrade -> QUIC CONNECT, post-handler quota 429, slot reuse and targeted session revoke", flush=True)
+                    print(f"PASS HTTPS WebSocket Upgrade -> {carrier}, post-handler quota 429, slot reuse and targeted session revoke", flush=True)
                 if websocket_drain:
                     command = [str(caller_bin), "websocket-drain", str(installation), public, str(keys)]
                     if args.websocket_service_drain_revoke:

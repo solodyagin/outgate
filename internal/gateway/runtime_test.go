@@ -274,7 +274,7 @@ func TestExactResolverDoesNotReselect(t *testing.T) {
 	handle := new(registry.Session)
 	sentinel := errors.New("stale handle")
 	calls := 0
-	resolve := exactResolver(func(got *registry.Session) (*quictunnel.BoundSession, error) {
+	resolve := routeResolver(func(got *registry.Session) (quictunnel.RouteSession, error) {
 		calls++
 		if got != handle {
 			t.Fatal("changed selected handle")

@@ -19,8 +19,8 @@ import (
 
 var ErrRuntimeClosed = errors.New("outgate: QUIC runtime closed")
 
-// SQLiteRuntime owns one QUIC listener, its admission/controller, exact handle
-// map and already provisioned control/replay stores. Shutdown must be called
+// SQLiteRuntime owns one QUIC listener, its admission controller, exact QUIC
+// and WSS handle maps, and already provisioned control/replay stores. Shutdown must be called
 // even after Serve fails. It never bootstraps, repairs or activates routes.
 type SQLiteRuntime struct {
 	mu                                          sync.Mutex
@@ -45,6 +45,7 @@ type SQLiteRuntime struct {
 	services                                    map[string]int64
 	tickets                                     map[*runtimeTicket]struct{}
 	sessions                                    map[*registry.Session]*BoundSession
+	wssSessions                                 map[*registry.Session]*WSSSession
 	handshakes                                  int
 	reserved                                    int64
 	stopOnce, storesOnce, drainedOnce           sync.Once
@@ -112,7 +113,7 @@ func OpenSQLiteRuntime(ctx context.Context, config SQLiteRuntimeConfig, limits R
 		return fail(err)
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	r := &SQLiteRuntime{limits: limits, charge: charge, tls: tlsConfig, quic: quicConfig, control: store, replay: replayStore, owner: owner, admission: admission, ctx: lifetime, cancel: cancel, peers: make(map[netip.Addr]runtimePeer), services: make(map[string]int64), tickets: make(map[*runtimeTicket]struct{}), sessions: make(map[*registry.Session]*BoundSession), drained: make(chan struct{}), drainDone: make(chan struct{}), closed: make(chan struct{})}
+	r := &SQLiteRuntime{limits: limits, charge: charge, tls: tlsConfig, quic: quicConfig, control: store, replay: replayStore, owner: owner, admission: admission, ctx: lifetime, cancel: cancel, peers: make(map[netip.Addr]runtimePeer), services: make(map[string]int64), tickets: make(map[*runtimeTicket]struct{}), sessions: make(map[*registry.Session]*BoundSession), wssSessions: make(map[*registry.Session]*WSSSession), drained: make(chan struct{}), drainDone: make(chan struct{}), closed: make(chan struct{})}
 	for _, id := range owner.ServiceIDs() {
 		r.services[id] = 0
 	}
@@ -227,8 +228,7 @@ func (r *SQLiteRuntime) ActivateProvisioned(ctx context.Context, service, path s
 
 // ControlStore/ReplayStore may be used by other runtime components; only this
 // runtime closes them, after its sessions and callbacks actually finish.
-// Other registration transports must use a future shared lifecycle owner, not
-// acquire independent leases behind this runtime's connection accounting.
+// All registration transports share this runtime's admission and accounting.
 func (r *SQLiteRuntime) ControlStore() *controlstate.Store { return r.control }
 func (r *SQLiteRuntime) ReplayStore() *replay.SQLite       { return r.replay }
 
@@ -270,13 +270,14 @@ type RuntimeStats struct {
 func (r *SQLiteRuntime) Stats() RuntimeStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return RuntimeStats{Connections: len(r.tickets), Handshakes: r.handshakes, Sessions: len(r.sessions), ReservedBytes: r.reserved, Stopping: r.stopping, Draining: r.draining}
+	return RuntimeStats{Connections: len(r.tickets), Handshakes: r.handshakes, Sessions: len(r.sessions) + len(r.wssSessions), ReservedBytes: r.reserved, Stopping: r.stopping, Draining: r.draining}
 }
 
 // BeginDrain atomically disables new admission, readiness and handle resolution.
-// Existing sessions reconnect concurrently within one deadline (default/max 30s).
-// It keeps UDP, security renewal and stores alive. The returned channel closes
-// when reconnect callers return, not necessarily when all native cleanup ends.
+// Existing QUIC sessions reconnect and WSS sessions drain concurrently within
+// one deadline (default/max 30s). The transport listeners, security renewal and
+// stores stay active. The returned channel tracks drain callers. Shutdown joins
+// all actual cleanup.
 // Repeated calls retain the first deadline. Stop may preempt at any time;
 // Shutdown remains required after external store users have finished.
 func (r *SQLiteRuntime) BeginDrain(deadline time.Time) <-chan struct{} {
@@ -291,6 +292,10 @@ func (r *SQLiteRuntime) BeginDrain(deadline time.Time) <-chan struct{} {
 		for _, bound := range r.sessions {
 			sessions = append(sessions, bound)
 		}
+		wssSessions := make([]*WSSSession, 0, len(r.wssSessions))
+		for _, bound := range r.wssSessions {
+			wssSessions = append(wssSessions, bound)
+		}
 		r.mu.Unlock()
 		ctx, cancel := context.WithDeadline(r.ctx, deadline)
 		go func() {
@@ -301,6 +306,17 @@ func (r *SQLiteRuntime) BeginDrain(deadline time.Time) <-chan struct{} {
 					if err := bound.Reconnect(ctx); err != nil {
 						_ = bound.Close(ctx)
 					}
+				})
+			}
+			for _, bound := range wssSessions {
+				pending.Go(func() {
+					if bound.mux.BeginDrain(deadline) == nil {
+						select {
+						case <-bound.mux.Done():
+						case <-ctx.Done():
+						}
+					}
+					_ = bound.mux.Close()
 				})
 			}
 			pending.Wait()
@@ -327,6 +343,10 @@ func (r *SQLiteRuntime) beginStop() {
 				conns = append(conns, ticket.conn)
 			}
 		}
+		wssSessions := make([]*WSSSession, 0, len(r.wssSessions))
+		for _, bound := range r.wssSessions {
+			wssSessions = append(wssSessions, bound)
+		}
 		r.mu.Unlock()
 		r.cancel()
 		go func() {
@@ -335,6 +355,9 @@ func (r *SQLiteRuntime) beginStop() {
 			var closing sync.WaitGroup
 			for _, conn := range conns {
 				closing.Go(func() { _ = conn.CloseWithError(quiccontrol.CodeNormal, "server_shutdown") })
+			}
+			for _, bound := range wssSessions {
+				closing.Go(func() { _ = bound.mux.Close() })
 			}
 			closing.Wait()
 			if transport != nil {

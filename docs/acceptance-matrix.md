@@ -41,13 +41,13 @@
 | 8.1.6 | Disconnect, reconnect/restart и отсутствие повторной доставки | 4 | SDK lifecycle |
 | 8.1.7 | Параллелизм, 429, ранний ответ, пустое тело и двунаправленная отмена | 4 | WSS-модель, QUIC spike |
 | 8.1.8 | Большие тела, bounded memory и SSE flush | 4 | QUIC spike, WSS-модель |
-| 8.1.9 | Медленный WSS stream и прогресс управления | 4 | WSS-модель |
+| 8.1.9 | Медленный WSS stream и прогресс управления | 4 | WSS state/credit, остаётся сквозной сценарий медленного потребителя |
 | 8.1.10 | Выбор listener/transport, недоступные UDP/WSS/TLS и отсутствие fallback | 4 | Конфигурация, smoke-тесты |
 | 8.1.11 | Request ID, forwarded/trace headers и безопасные логи | 4 | — |
 | 8.1.12 | Graceful shutdown, deadlines и уникальность instance | 4 | SDK lifecycle, реестр |
-| 8.1.13 | Неизменённые gorilla/coder WebSocket handlers, Hijacker и frames | 4 | QUIC internal CONNECT, WSS-модель |
+| 8.1.13 | Неизменённые gorilla/coder WebSocket handlers, Hijacker и frames | 4 | Gorilla через QUIC и WSS на [HTTPS-стенде](public-http-milestone.md), остаётся coder |
 | 8.1.14 | Handshake, Origin, subprotocol, отказ, private credentials и момент 101 | 4 | QUIC internal CONNECT, SDK codecs |
-| 8.1.15 | Параллельные WS/HTTP/SSE, backpressure, 429 и слот после Hijack | 4 | WSS-модель |
+| 8.1.15 | Параллельные WS/HTTP/SSE, backpressure, 429 и слот после Hijack | 4 | Квота и слот после Hijack на [HTTPS-стенде](public-http-milestone.md), остаётся совместная нагрузка |
 | 8.1.16 | WS idle, write timeout, disconnect, drain и изоляция каналов | 4 | WSS-модель, SDK lifecycle |
 
 ### 8.2. Версии и канарейка

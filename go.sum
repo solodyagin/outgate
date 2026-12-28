@@ -6,6 +6,8 @@ github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqf
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50/go.mod h1:yUo1AMMpsPIDFGuwDK8nLcf8+vvAd5l2O6JDZ6hpwrM=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
+github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
 github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs4luLUK2k=
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=
@@ -22,12 +24,8 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 h1:1EYB5IzjZawrrnELUi78f9fPu57HuXjmddZPjrls/28=
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.3/go.mod h1:JXeL+ps8p7/KNMjDQk3TCwPpBy0wYklyWTfbkIzdIFU=
-github.com/solodyagin/outgate-sdk v0.0.0-20261213094659-06f7c54fa6c6 h1:ruNXLcT4ItIy7mrKFdVaYr8+8kag6TFJqZ1vGjNNZjI=
-github.com/solodyagin/outgate-sdk v0.0.0-20261213094659-06f7c54fa6c6/go.mod h1:Ex3dZl9XlXuOz2s+jiMIPFI7KrouqEuL9oidVG226zg=
-github.com/solodyagin/outgate-sdk v0.0.0-20261224102443-784cb2198868 h1:093ccejN7ufkttkcX1POuoEFET4jDeOlsOSStiFvaQw=
-github.com/solodyagin/outgate-sdk v0.0.0-20261224102443-784cb2198868/go.mod h1:Ex3dZl9XlXuOz2s+jiMIPFI7KrouqEuL9oidVG226zg=
-github.com/solodyagin/outgate-sdk v0.0.0-20261228075102-e01926791ebf h1:LYboDiijqnbkT9VlOcvYRm6Tp9pGFFLtU+pj5DmuP/o=
-github.com/solodyagin/outgate-sdk v0.0.0-20261228075102-e01926791ebf/go.mod h1:Ex3dZl9XlXuOz2s+jiMIPFI7KrouqEuL9oidVG226zg=
+github.com/solodyagin/outgate-sdk v0.0.0-20261228081850-aa3182890ea2 h1:jRC8CF02vemwsZuRedqV9NEoH1src2yWthNJBdu3L5k=
+github.com/solodyagin/outgate-sdk v0.0.0-20261228081850-aa3182890ea2/go.mod h1:OEFsnEnWGkol0jRKhL7fU1OI6VRUMydIEfnY32+5fBs=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=

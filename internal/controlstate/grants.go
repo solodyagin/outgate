@@ -165,10 +165,21 @@ func (s *Store) GrantForPeer(ctx context.Context, id string, peer GrantPeer) (Gr
 	return record, nil
 }
 
+// AuthenticateDeploymentGrant verifies the credential and mTLS identity before
+// a tunnel upgrade. Registration still requires a fresh exact binding check.
+func (s *Store) AuthenticateDeploymentGrant(ctx context.Context, credential string, peer GrantPeer) error {
+	_, err := s.checkDeploymentCredential(ctx, credential, peer, nil)
+	return err
+}
+
 // VerifyDeploymentGrant verifies the secret and exact registration binding.
 // Registry publication, one-live-session ownership and generation high-water
 // advancement require AcquireRegistration plus the registry owner transaction.
 func (s *Store) VerifyDeploymentGrant(ctx context.Context, credential string, peer GrantPeer, reg v1.Register) (GrantRecord, error) {
+	return s.checkDeploymentCredential(ctx, credential, peer, &reg)
+}
+
+func (s *Store) checkDeploymentCredential(ctx context.Context, credential string, peer GrantPeer, reg *v1.Register) (GrantRecord, error) {
 	conn, err := s.connection(ctx)
 	if err != nil {
 		return GrantRecord{}, err
@@ -177,7 +188,12 @@ func (s *Store) VerifyDeploymentGrant(ctx context.Context, credential string, pe
 	if _, err := s.metadata(ctx, conn); err != nil {
 		return GrantRecord{}, err
 	}
-	record, err := s.verifyDeploymentGrant(ctx, conn, credential, peer, reg)
+	var record GrantRecord
+	if reg == nil {
+		record, err = s.authenticateDeploymentGrant(ctx, conn, credential, peer)
+	} else {
+		record, err = s.verifyDeploymentGrant(ctx, conn, credential, peer, *reg)
+	}
 	if err != nil {
 		return GrantRecord{}, err
 	}
@@ -188,7 +204,21 @@ func (s *Store) VerifyDeploymentGrant(ctx context.Context, credential string, pe
 }
 
 func (s *Store) verifyDeploymentGrant(ctx context.Context, q queryer, credential string, peer GrantPeer, reg v1.Register) (GrantRecord, error) {
-	if len(credential) > 385 || reg.Validate() != nil {
+	if reg.Validate() != nil {
+		return GrantRecord{}, ErrDenied
+	}
+	record, err := s.authenticateDeploymentGrant(ctx, q, credential, peer)
+	if err != nil {
+		return GrantRecord{}, err
+	}
+	if !registrationMatchesGrant(reg, record) {
+		return GrantRecord{}, ErrDenied
+	}
+	return record, nil
+}
+
+func (s *Store) authenticateDeploymentGrant(ctx context.Context, q queryer, credential string, peer GrantPeer) (GrantRecord, error) {
+	if len(credential) > 385 {
 		return GrantRecord{}, ErrDenied
 	}
 	id, encoded, ok := strings.Cut(credential, ".")
@@ -196,6 +226,7 @@ func (s *Store) verifyDeploymentGrant(ctx context.Context, q queryer, credential
 		return GrantRecord{}, ErrDenied
 	}
 	secret, err := base64.RawURLEncoding.DecodeString(encoded)
+	defer clear(secret)
 	if err != nil || len(secret) < 32 || base64.RawURLEncoding.EncodeToString(secret) != encoded {
 		return GrantRecord{}, ErrDenied
 	}
@@ -204,7 +235,7 @@ func (s *Store) verifyDeploymentGrant(ctx context.Context, q queryer, credential
 		return GrantRecord{}, err
 	}
 	digest := sha256.Sum256(secret)
-	if subtle.ConstantTimeCompare(digest[:], hash) != 1 || !registrationMatchesGrant(reg, record) {
+	if subtle.ConstantTimeCompare(digest[:], hash) != 1 {
 		return GrantRecord{}, ErrDenied
 	}
 	return record, nil

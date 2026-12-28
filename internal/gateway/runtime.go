@@ -1,4 +1,4 @@
-// Package gateway composes signed service ingress with the owned QUIC transport.
+// Package gateway composes signed service ingress with the owned tunnel transports.
 package gateway
 
 import (
@@ -32,6 +32,7 @@ type Config struct {
 	TCPConnectionBytes int64
 	Tunnel             quictunnel.SQLiteRuntimeConfig
 	TunnelLimits       quictunnel.RuntimeLimits
+	EnableWSS          bool // serve WSS upgrades at /tunnel on service mTLS
 	// TLS identity, stores, routes, resolution and admission callbacks are owned
 	// by this runtime and must be unset in Service/State. Other service settings
 	// retain the signed listener semantics, including post-commit revalidation.
@@ -51,13 +52,14 @@ type Config struct {
 
 // Runtime owns both ingress listeners and one pair of provisioned stores.
 // Shutdown must be called even after Serve fails. GracefulShutdown coordinates
-// HTTP completion and QUIC reconnect; Shutdown forces immediate cancellation.
+// HTTP completion, QUIC reconnect and WSS drain. Shutdown forces immediate cancellation.
 // It does not initialize or repair state.
 type Runtime struct {
 	mu                             sync.Mutex
 	tunnel                         tunnelOwner
 	server                         *http.Server
 	handler                        http.Handler
+	wss                            http.Handler
 	connectionLimits               servicecall.ConnectionLimits
 	maxRequests, active            int
 	started, httpServing, stopping bool
@@ -173,7 +175,7 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s, err = bindRecipientAdmission(s, config.State, exactResolver(tunnel.Session), active)
+	s, err = bindRecipientAdmission(s, config.State, routeResolver(tunnel.Resolve), active)
 	if err != nil {
 		return fail(err)
 	}
@@ -185,10 +187,13 @@ func OpenSQLiteRuntime(ctx context.Context, config Config) (*Runtime, error) {
 	server.TLSConfig.MaxVersion = server.TLSConfig.MinVersion
 	server.TLSConfig.SessionTicketsDisabled = true
 	runtime := newRuntime(tunnel, server, config.Connections, config.MaxRequests)
+	if config.EnableWSS {
+		runtime.wss = http.HandlerFunc(tunnel.ServeWSS)
+	}
 	runtime.routes = tunnel.Routes()
 	runtime.activateProvisioned = tunnel.ActivateProvisioned
 	runtime.publicResolve = publicResolver(tunnel.ControlStore(), func(session *registry.Session) (publicTransport, error) {
-		bound, err := tunnel.Session(session)
+		bound, err := tunnel.Resolve(session)
 		if err != nil {
 			return nil, err
 		}
@@ -237,7 +242,7 @@ func fresh(ctx context.Context, source func(context.Context) (time.Time, error))
 	return deadline, nil
 }
 
-func exactResolver(resolve func(*registry.Session) (*quictunnel.BoundSession, error)) func(context.Context, registry.Decision) (servicecall.Recipient, error) {
+func routeResolver(resolve func(*registry.Session) (quictunnel.RouteSession, error)) func(context.Context, registry.Decision) (servicecall.Recipient, error) {
 	return func(ctx context.Context, route registry.Decision) (servicecall.Recipient, error) {
 		if err := ctx.Err(); err != nil {
 			return servicecall.Recipient{}, err
@@ -335,6 +340,10 @@ func (r *Runtime) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	r.handlers.Add(1)
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); r.active--; r.mu.Unlock(); r.handlers.Done() }()
+	if r.wss != nil && req.URL.Path == "/tunnel" {
+		r.wss.ServeHTTP(w, req)
+		return
+	}
 	if err := r.ready(req.Context()); err != nil {
 		servicecall.RejectRuntime(w, req, http.StatusServiceUnavailable)
 		return

@@ -40,6 +40,7 @@ type MilestoneInstallation struct {
 	Profile         string        `json:"profile"`
 	HTTPS           string        `json:"https"`
 	QUIC            string        `json:"quic"`
+	WSS             bool          `json:"wss,omitempty"`
 	ServiceHTTPS    string        `json:"service_https"`
 	ControlEpoch    [32]byte      `json:"control_epoch"`
 	ReplayEpoch     [32]byte      `json:"replay_epoch"`
@@ -126,7 +127,11 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 	}
 	if c.JWT != nil {
 		var jwtFields map[string]json.RawMessage
-		if len(fields) != 9 || json.Unmarshal(fields["jwt"], &jwtFields) != nil || jwtFields["issuer"] == nil ||
+		expectedFields := 9
+		if c.WSS {
+			expectedFields++
+		}
+		if len(fields) != expectedFields || json.Unmarshal(fields["jwt"], &jwtFields) != nil || jwtFields["issuer"] == nil ||
 			(c.JWT.JWKSURL == "" && jwtFields["delegation_key"] == nil) || (c.JWT.JWKSURL != "" && jwtFields["jwks_url"] == nil) {
 			return c, "", ErrMilestone
 		}
@@ -152,7 +157,7 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 		if len(jwtFields) != expected {
 			return c, "", ErrMilestone
 		}
-	} else if len(fields) != 8 {
+	} else if len(fields) != 8 || c.WSS {
 		return c, "", ErrMilestone
 	}
 	return c, root, nil
@@ -243,6 +248,7 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 		signedRate.PerSecond = 4
 	}
 	config := gateway.Config{
+		EnableWSS:    c.WSS,
 		Tunnel:       quictunnel.SQLiteRuntimeConfig{Control: control, Registry: routes, Replay: replayConfig, MinimumControlRevision: c.MinimumRevision, Certificate: pair.Certificate, ClientRoots: roots, Admission: quictunnel.DurableAdmissionConfig{TrustDomain: "outgate.test", Policy: policy, Limits: quictunnel.RegistrationLimits{PerServicePerMinute: 30, PerIPPerMinute: 30, MaxConcurrent: 2, MaxTrackedIPs: 16}}},
 		TunnelLimits: quictunnel.RuntimeLimits{MaxConnections: 4, ConnectionsPerIP: 4, MaxHandshakes: 2, HandshakesPerIP: 2, BufferBytes: 16 << 20, BufferBytesPerService: 8 << 20, ConnectionOverheadBytes: 65536, StreamReceiveWindow: 32768, ConnectionReceiveWindow: 131072},
 		Connections:  servicecall.ConnectionLimits{MaxConnections: 16, ConnectionsPerIP: 16}, MaxRequests: 16,

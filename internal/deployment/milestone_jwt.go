@@ -26,6 +26,7 @@ type MilestoneJWTFiles struct {
 	JWKSURL, JWKSCA                  string
 	BrowserSSE                       bool
 	BrowserWebSocket                 bool
+	WSS                              bool
 }
 
 type milestoneJWT struct {

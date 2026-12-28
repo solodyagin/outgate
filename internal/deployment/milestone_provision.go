@@ -80,6 +80,9 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	}
 	until := time.Now().UTC().Truncate(time.Second).Add(45 * time.Minute)
 	c := MilestoneInstallation{Profile: MilestoneProfile, HTTPS: https, QUIC: quic, ServiceHTTPS: serviceHTTPS, ValidUntil: until, MinimumRevision: 4}
+	if jwt != nil {
+		c.WSS = jwt.WSS
+	}
 	var callerDigest string
 	if callerArtifact != "" {
 		c.Profile = mixedMilestoneProfile
@@ -403,6 +406,9 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 			jwtConfig["jwks_url"] = c.JWT.JWKSURL
 		}
 		serviceConfig["jwt"] = jwtConfig
+	}
+	if c.WSS {
+		serviceConfig["wss"] = true
 	}
 	if err = document("service.json", serviceConfig); err != nil {
 		return err

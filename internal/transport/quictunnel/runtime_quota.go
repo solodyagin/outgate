@@ -43,6 +43,22 @@ func (r *SQLiteRuntime) connectionContext(ctx context.Context, info *quic.Client
 	if err != nil {
 		return nil, err
 	}
+	ticket, err := r.reserveHandshake(ip)
+	if err != nil {
+		return nil, err
+	}
+	context.AfterFunc(ctx, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !ticket.attached {
+			r.releaseLocked(ticket)
+		}
+	})
+	return context.WithValue(ctx, runtimeTicketKey{}, ticket), nil
+}
+
+func (r *SQLiteRuntime) reserveHandshake(ip netip.Addr) (*runtimeTicket, error) {
+	var err error
 	r.mu.Lock()
 	peer := r.peers[ip]
 	if r.stopping || r.draining || len(r.tickets) >= r.limits.MaxConnections || peer.connections >= r.limits.ConnectionsPerIP || r.handshakes >= r.limits.MaxHandshakes || peer.handshakes >= r.limits.HandshakesPerIP || r.reserved > r.limits.BufferBytes-r.charge {
@@ -65,14 +81,7 @@ func (r *SQLiteRuntime) connectionContext(ctx context.Context, info *quic.Client
 	r.handshakes++
 	r.reserved += r.charge
 	r.mu.Unlock()
-	context.AfterFunc(ctx, func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if !ticket.attached {
-			r.releaseLocked(ticket)
-		}
-	})
-	return context.WithValue(ctx, runtimeTicketKey{}, ticket), nil
+	return ticket, nil
 }
 
 func (r *SQLiteRuntime) attach(conn *quic.Conn) *runtimeTicket {

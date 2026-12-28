@@ -146,14 +146,20 @@ func (a *DurableAdmission) security(ctx context.Context) (AdmissionSecurity, err
 }
 
 func (a *DurableAdmission) admit(ctx context.Context, state tls.ConnectionState, ip netip.Addr, credential []byte, reg v1.Register) (Binding, error) {
+	return a.admitTransport(ctx, state, ip, credential, reg, registry.QUIC, a.config.Policy, false)
+}
+
+func (a *DurableAdmission) admitTransport(ctx context.Context, state tls.ConnectionState, ip netip.Addr, credential []byte, reg v1.Register, transport registry.Transport, policy RegistrationPolicy, reserved bool) (Binding, error) {
 	if ctx.Err() != nil {
 		return Binding{}, ctx.Err()
 	}
-	release, err := a.gate.enter(ip)
-	if err != nil {
-		return Binding{}, registrationRejection(err)
+	if !reserved {
+		release, err := a.gate.enter(ip)
+		if err != nil {
+			return Binding{}, registrationRejection(err)
+		}
+		defer release()
 	}
-	defer release()
 	peer, verified := peeridentity.Read(&state, a.config.TrustDomain, time.Now())
 	if !verified {
 		return Binding{}, registrationRejection(controlstate.ErrDenied)
@@ -161,7 +167,7 @@ func (a *DurableAdmission) admit(ctx context.Context, state tls.ConnectionState,
 	if err := a.gate.service(peer.ServiceID); err != nil {
 		return Binding{}, registrationRejection(err)
 	}
-	ack, err := a.config.Policy.prepare(reg)
+	ack, err := policy.prepare(reg)
 	if err != nil {
 		return Binding{}, err
 	}
@@ -174,7 +180,7 @@ func (a *DurableAdmission) admit(ctx context.Context, state tls.ConnectionState,
 		initial, err = a.security(ctx)
 		return err
 	}, Commit: func(ctx context.Context, _ tls.ConnectionState, reg v1.Register, lease *controlstate.RegistrationLease) (Binding, error) {
-		result, err := a.config.Owner.Register(ctx, lease, reg, registry.QUIC)
+		result, err := a.config.Owner.Register(ctx, lease, reg, transport)
 		if err != nil {
 			return Binding{}, err
 		}
