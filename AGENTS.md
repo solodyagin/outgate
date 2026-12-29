@@ -34,3 +34,26 @@
 - [commit](.agents/skills/commit/SKILL.md) — подготовка сообщений и создание Git-коммитов по Conventional Commits с проверками Outgate.
 
 При использовании прочитайте `SKILL.md` и указанные в нём правила именования.
+
+## Навыки Go
+
+Приоритет имеют ТЗ и протокол Outgate, затем архитектурные ограничения репозитория,
+локальные правила разработки и только затем [рекомендации Go](.agents/third-party/samber-cc-skills-golang/README.md).
+Читайте только нужные для задачи `.agents/skills/golang-<имя>/SKILL.md` и относящиеся к ней материалы.
+Ссылки на отсутствующие навыки — необязательные внешние рекомендации.
+
+| Задача | Имена после `golang-` |
+|---|---|
+| QUIC, WSS, WebSocket | concurrency, context, safety, security |
+| Авторизация, mTLS | security, error-handling, safety |
+| Graceful drain | concurrency, context, testing |
+| HTTP streaming | performance, benchmark, safety |
+| SQLite | database, context, error-handling |
+| Публикация SDK | dependency-management, continuous-integration |
+| Диагностика | troubleshooting, observability |
+| Рефакторинг | refactoring, code-style, testing |
+
+Сохраняйте production-first и fail-closed. Не ослабляйте TLS, mTLS, авторизацию и транспортные ограничения.
+После начала передачи бизнес-запроса запрещён повтор для любого метода.
+Не меняйте архитектуру и не добавляйте зависимости автоматически по рекомендациям навыков.
+Команды из примеров и шаблоны CI не запускайте автоматически.
