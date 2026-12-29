@@ -74,6 +74,8 @@ GOWORK=off go -C outgate-sdk test -race ./transport/wss \
 
 ```bash
 GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload
+GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload --drop-upload-replica quic
+GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload --drop-upload-replica wss
 ```
 
 Сценарий собирает CLI с закреплённым SDK, создаёт loopback-установку и запускает
@@ -81,6 +83,14 @@ GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload
 отправляет через публичный HTTPS по две загрузки размером 2 МиБ с
 `Content-Length` и с chunked HTTP/1.1. Для каждого вида framing проверяет
 идентификаторы QUIC- и WSS-реплик, полный размер и SHA-256 на стороне обработчика.
+
+С `--drop-upload-replica` клиент приостанавливает POST на 2 МиБ после первых
+256 КиБ. Сценарий подтверждает чтение этих байтов по журналу приложения и
+принудительно завершает процесс выбранной реплики. Клиент ожидает HTTP 502
+или HTTP 504 при истечении тайм-аута QUIC,
+после чего отдельный POST проверяет доступность оставшейся реплики.
+После остановки стенда журналы должны показать ровно один вход в обработчик
+с токеном прерванного POST, на завершённой реплике.
 
 ## Обязательные правила и прямые команды
 

@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 
 def check_mixed_uploads(public, trusted, running, wss_log):
@@ -67,6 +68,77 @@ def check_mixed_uploads(public, trusted, running, wss_log):
         print(f"PASS public HTTPS POST /upload, {framing}, 2 MiB verified by both QUIC and WSS replicas", flush=True)
 
 
+def check_upload_disconnect(public, trusted, running, logs, transport):
+    target = 0 if transport == "quic" else 1
+    survivor = f"demo-{2-target}".encode()
+    token = uuid4().hex
+    entered = f"demo upload {token} entered"
+    checkpoint = f"demo upload {token} consumed {256 << 10}"
+
+    def probe():
+        with closing(HTTPSConnection(public, context=trusted, timeout=5)) as connection:
+            connection.request("POST", "/upload", body=b"")
+            with connection.getresponse() as response:
+                return response.status, response.read(4096)
+
+    # With both replicas ready, the next request after the sibling goes to
+    # the selected victim. The victim's log confirms the actual dispatch.
+    for _ in range(2):
+        status, receipt = probe()
+        assert status == 200, f"upload probe returned HTTP {status}"
+        if receipt.split()[0] == survivor:
+            break
+    else:
+        raise AssertionError("could not position the pool on the selected replica")
+
+    # Killing a QUIC process can leave the peer waiting for its idle timeout.
+    with closing(HTTPSConnection(public, context=trusted, timeout=65)) as connection:
+        connection.putrequest("POST", "/upload")
+        connection.putheader("Content-Length", str(2 << 20))
+        connection.putheader("X-Demo-Upload-Probe", token)
+        connection.endheaders()
+        connection.send(bytes(range(256)) * 1024)
+        deadline = time.monotonic() + 10
+        while checkpoint not in logs[target].read_text(encoding="utf-8"):
+            assert all(peer.poll() is None for peer in running), "a process exited before the upload checkpoint"
+            assert time.monotonic() < deadline, "the selected replica did not consume the upload prefix"
+            time.sleep(.05)
+
+        victim = running[target+1]
+        victim.kill()
+        assert victim.wait(timeout=5) != 0, "replica did not exit abruptly"
+
+        # Finish sending only after the crash. The gateway can close its
+        # request reader as soon as it detects the broken tunnel.
+        try:
+            connection.send(bytes((2 << 20) - (256 << 10)))
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+            pass
+        with connection.getresponse() as response:
+            failure_status = response.status
+            expected_failures = (502, 504) if transport == "quic" else (502,)
+            assert failure_status in expected_failures, f"interrupted upload returned HTTP {failure_status}"
+            response.read(4096)
+
+    deadline = time.monotonic() + 30
+    while True:
+        assert running[0].poll() is None and running[2-target].poll() is None, "gateway or surviving replica exited"
+        status, receipt = probe()
+        if status == 200:
+            assert receipt.split() == [survivor, b"0", sha256(b"").hexdigest().encode()], "unexpected surviving replica receipt"
+            break
+        assert status in (502, 503), f"unexpected status while removing failed replica: HTTP {status}"
+        assert time.monotonic() < deadline, "the surviving replica never served a fresh request"
+        time.sleep(.25)
+
+    def confirm_no_retry():
+        counts = [path.read_text(encoding="utf-8").count(entered) for path in logs]
+        assert counts[target] == 1 and counts[1-target] == 0, f"unexpected handler entry counts for interrupted upload: {counts}"
+        print(f"PASS {transport.upper()} replica killed mid-upload; HTTP {failure_status}, one handler entry, surviving replica served a fresh POST", flush=True)
+
+    return confirm_no_retry
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--template", type=Path)
@@ -84,7 +156,11 @@ def main():
     lifecycle.add_argument("--websocket-service-drain", action="store_true", help="drain the service with two active public WebSockets")
     lifecycle.add_argument("--websocket-service-drain-revoke", action="store_true", help="revoke one WebSocket session while the service is draining")
     lifecycle.add_argument("--mixed-upload", action="store_true", help="check large public HTTPS uploads through QUIC and WSS replicas")
+    parser.add_argument("--drop-upload-replica", choices=("quic", "wss"),
+                        help="with --mixed-upload, kill the selected replica after it consumes a POST prefix")
     args = parser.parse_args()
+    if args.drop_upload_replica and not args.mixed_upload:
+        parser.error("--drop-upload-replica requires --mixed-upload")
     if args.mixed_upload and args.transport != "quic":
         parser.error("--mixed-upload selects both transports")
     service_drain = args.websocket_service_drain or args.websocket_service_drain_revoke
@@ -273,8 +349,13 @@ def main():
                     with (work / "service.log").open() as evidence:
                         assert "service: WSS milestone ready" in evidence.read(4096)
                 print(f"PASS HTTPS -> {carrier} -> template handler; real recovery barrier", flush=True)
+                confirm_no_retry = None
                 if args.mixed_upload:
                     check_mixed_uploads(public, trusted, running, replica_log_path)
+                    if args.drop_upload_replica:
+                        confirm_no_retry = check_upload_disconnect(
+                            public, trusted, running, [work / "service.log", replica_log_path], args.drop_upload_replica,
+                        )
                 elif args.mixed or args.protected:
                     assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
                     exercise = [str(caller_bin), str(installation), service]
@@ -329,7 +410,14 @@ def main():
                         print("PASS mTLS revoke closes the selected session before the drain deadline; unrelated WebSocket survives until force", flush=True)
                     print("PASS new Upgrade returns 503, active WebSockets echo until the deadline, forced close and slot cleanup", flush=True)
                 else:
-                    stop_pair(running)
+                    if args.drop_upload_replica == "quic":
+                        stop_pair([running[0], running[2]])
+                    elif args.drop_upload_replica == "wss":
+                        stop_pair(running[:2])
+                    else:
+                        stop_pair(running)
+                if confirm_no_retry is not None:
+                    confirm_no_retry()
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:
                 logs = [("gateway", gateway_log), ("service", service_log)]
