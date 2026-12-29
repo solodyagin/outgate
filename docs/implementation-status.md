@@ -1,23 +1,23 @@
 # Статус реализации Outgate
 
-Обновлено: 2026-12-28. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
+Обновлено: 2026-12-29. Общий статус gateway, SDK и service-template хранится в этом файле в `docs/implementation-status.md` репозитория gateway. Он описывает фактическую реализацию и доказательства, а нормативные требования остаются в [ТЗ](requirements.md) и [матрице приёмки](acceptance-matrix.md).
 
 ## Точка продолжения
 
-- **Задача.** Автоматически восстановить WSS после обрыва и проверить возврат реплики в смешанный пул QUIC/WSS.
-- **Результат.** Защищённый профиль шаблона повторно подключается по WSS после очистки старой сессии. Временные сбои используют экспоненциальную задержку с jitter. Новая сессия заново проходит проверку допуска, регистрацию и readiness. Интеграционный тест обрывает TCP-соединение процесса из шаблона и проверяет смешанный round-robin до и после восстановления, а также доставку через QUIC во время повторного Upgrade.
+- **Задача.** Опубликовать SDK с типизированным отказом WSS Upgrade, обновить пины и проверить политику повторного подключения.
+- **Результат.** SDK возвращает типизированный HTTP-статус без тела и заголовков ответа. Защищённый профиль шаблона использует существующую задержку с jitter после `429` и `503`, завершает запуск с ошибкой безопасности после `401` и `403`. Остальные статусы завершают запуск с ошибкой протокола. SDK `b0fd580` опубликован, шлюз, его тестовый модуль и шаблон закрепляют одну ревизию.
 - **Незавершённое.** Смешанный сценарий через публичный HTTPS CLI, большие загрузки запросов, полная матрица WSS/mixed mode, совместимость WebSocket-библиотек и production-параметры публичного WebSocket.
-- **Проверки.** [Сценарий восстановления реплики](checks.md#смешанная-маршрутизация-quic-и-wss) прошёл на Linux с `-race` и штатным 120-секундным recovery. Подтверждены новый session handle того же экземпляра, доставка через QUIC во время обрыва и возврат WSS в round-robin. Двухпроцессный HTTPS CLI `--transport wss --websocket-service-drain` прошёл, включая подписанный вызов, 503 для новых Upgrade и очистку активных WebSocket. Gateway full прошёл 18 проверок. В шаблоне прошли race tests и vet. Windows/amd64 build шаблона и компиляция тестов шлюза и шаблона прошли.
-- **Блокеры.** Закреплённый SDK скрывает HTTP-статус отклонённого Upgrade. Шаблон завершает запуск при таком отказе. Нативная Windows и браузерная приёмка требуют соответствующих сред.
-- **Следующий шаг.** Добавить в SDK типизированный статус отказа WSS Upgrade и проверить повтор при временных `429`/`503` с отказом при `401`/`403`.
+- **Проверки.** Три Linux mTLS-прогона с `-race` и `GOWORK=off` подтвердили повтор после `429` и `503` и остановку после одного ответа `401` или `403`. Версия SDK проверена в метаданных тестового бинарника. SDK full (11), gateway full (18), race-тесты и vet шаблона, Windows/amd64 cross-build и проверки SBOM прошли. Команда приведена в [проверках](checks.md#отказы-wss-upgrade-и-переподключение).
+- **Блокеры.** Нативная Windows и браузерная приёмка требуют соответствующих сред.
+- **Следующий шаг.** Проверить смешанный QUIC/WSS-сценарий через публичный HTTPS CLI и большие загрузки запросов.
 
 ## Срез исходников
 
 | Компонент | Проверенная ревизия | Область текущих изменений | Закреплённый SDK |
 | --- | --- | --- | --- |
-| Gateway | Коммит с этой редакцией статуса | WSS admission, двухпроцессный стенд и тест восстановления WSS в смешанном пуле | `v0.0.0-20261228081850-aa3182890ea2` |
-| SDK | `aa31828` | WSS bootstrap, flow control, HTTP, WebSocket и lifecycle | — |
-| Service template | `c86612f` | WSS в защищённом профиле и цикл переподключения | `v0.0.0-20261228081850-aa3182890ea2` |
+| Gateway | Коммит с этой редакцией статуса | Новый пин SDK и воспроизводимая проверка отказов WSS Upgrade | `v0.0.0-20261229115257-b0fd5805b4d8` |
+| SDK | `b0fd580` | Типизированный HTTP-статус отказа WSS Upgrade | — |
+| Service template | `50d3aa4` | Политика повторов WSS и mTLS-тест с опубликованным SDK | `v0.0.0-20261229115257-b0fd5805b4d8` |
 
 SDK и template хранятся в отдельных репозиториях. Опубликованная зависимость закреплена в `go.mod` шлюза и шаблона. [SDK](https://github.com/solodyagin/outgate-sdk) · [Service template](https://github.com/solodyagin/outgate-service-template).
 
@@ -41,7 +41,7 @@ SDK и template хранятся в отдельных репозиториях.
 | --- | ---: | ---: | --- |
 | Контракты и совместимость | 10 | 3 | Schemas, golden corpus, validators, историческая контрактная приёмка. Нет полного live Admin API и релизной совместимости; см. [матрицу](acceptance-matrix.md), [compatibility](compatibility.md). |
 | QUIC и lifecycle | 15 | 3 | HTTP/3, admission, reconnect, readiness, drain, quotas и WebSocket CONNECT. Проверен drain публичного WebSocket при остановке шлюза и сервиса. Остаётся полная платформенная приёмка. [Runtime](../internal/transport/quictunnel/runtime.go) · [Межмодульные тесты](../internal/transport/quictunnel/driver_test.go) |
-| WSS | 8 | 2 | TLS 1.3 mTLS, Upgrade, multiplexing, HTTP и WebSocket в [SDK](https://github.com/solodyagin/outgate-sdk/tree/aa31828/transport/wss) и [защищённом профиле](public-http-milestone.md). Остаются полный набор WSS-сценариев, автоматическое переподключение в шаблоне и приёмка под нагрузкой. |
+| WSS | 8 | 2 | TLS 1.3 mTLS, Upgrade, multiplexing, HTTP и WebSocket в [SDK](https://github.com/solodyagin/outgate-sdk/tree/aa31828/transport/wss) и [защищённом профиле](public-http-milestone.md). Шаблон восстанавливает подключение после обрыва. Остаются полный набор WSS-сценариев и приёмка под нагрузкой. |
 | WebSocket | 7 | 3 | Публичный HTTPS Upgrade через QUIC CONNECT и WSS предоставляет Gorilla WebSocket виртуальный HTTP/1.1 и `Hijacker` с сессионной квотой. Остаются матрица совместимости прикладных библиотек и полная приёмка. |
 | Identity, credentials и межсервисные вызовы | 12 | 3 | mTLS, signed delivery, replay, managed issuer, durable revocations, renewal, discovery; [servicecall](../internal/servicecall/README.md), [renewal tests](../internal/servicecall/security_renewal_test.go). Не завершены полный запуск providers, reload и production-приёмка. |
 | Реестр, rollout, mounts и failover | 8 | 3 | Registry models, snapshots, durable registration publication, mount rewrite; [registry](../internal/registry/README.md), [mount tests](../internal/servicecall/mount_test.go). Admin mutation publication и полная failover/rollout приёмка остаются. |
@@ -94,6 +94,7 @@ SDK и template хранятся в отдельных репозиториях.
 | Защищённое публичное SSE в CLI | PASS: Linux E2E `--browser-sse` и `--protected`, gateway full (18), template race/vet, Linux/Windows SBOM, govulncheck, Windows build/test compile | Ревизии в срезе выше. После реального 120s recovery два HTTPS/HTTP/2 потока идут через reverse QUIC/HTTP3. Проверены JWT, роль, Origin, 404 без opt-in, отказ после отзыва и изоляция активного потока при mTLS-публикации `sid`. |
 | Квота защищённого SSE в CLI | PASS: Linux E2E `--browser-sse`, gateway full (18), template race/vet, Linux/Windows SBOM и Windows build/test compile | SDK `42a807c`, template `3b2c768`. Публичный HTTP/2 возвращает `429` с `Retry-After: 1` при двух активных потоках одной сессии. Закрытие потока позволяет открыть новый, другая сессия сохраняет доставку. Оба сервиса прошли штатное окно recovery. |
 | WSS и публичный WebSocket | PASS: `--browser-websocket`, `--websocket-drain`, `--websocket-service-drain`, `--websocket-service-drain-revoke` с `--transport wss`; `--browser-websocket` с QUIC | Пины и ревизии в срезе выше. Защищённый loopback-профиль, реальные TLS/SQLite и 120s recovery. Подписанный HTTPS-вызов идёт через тот же transport. Первый прогон отзыва при drain дошёл до очистки, но сервис завершился с кодом ошибки на дедлайне. После исправления перехода повтор с опубликованным SDK завершился успешно. |
+| Восстановление WSS в пуле QUIC/WSS | PASS: Linux acceptance с `-race`, штатным 120s recovery и отдельным процессом шаблона | Gateway `30e5d40` и template `c86612f`. Новый handle того же экземпляра после разрыва TCP, доставка через QUIC во время повторного Upgrade и возвращение WSS в round-robin. Двухпроцессный CLI WSS также прошёл drain сервиса. |
 | Native Windows, актуальный удалённый CI, PostgreSQL и load acceptance | Не выполнялись в этой оценке | Workflow definitions и исторические ссылки не подтверждают текущий полный профиль. |
 
 Исходники тестов подтверждают наличие отдельных реальных интеграций: [public HTTPS→native tunnel](../internal/publichttp/tunnel_test.go), [SDK drain/readiness interoperability](../internal/transport/quictunnel/driver_test.go), [mTLS publication→synchronization](../internal/servicecall/publisher_client_test.go), [discovery с current grant/policy](../internal/servicecall/discovery_test.go). Существование этих тестов и успешный package run не означают прохождение всех 107 сценариев матрицы в полном профиле.

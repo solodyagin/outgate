@@ -46,6 +46,17 @@ GOWORK=off go test -race -v -tags=outgate_acceptance ./internal/transport/quictu
 
 Для другого расположения шаблона задайте `OUTGATE_TEMPLATE_CHECKOUT`. Прогон собирает тестовый процесс из шаблона и дополнительно проверяет резкий обрыв TCP, работу маршрута через QUIC во время повторного Upgrade и возврат той же WSS-реплики в round-robin с новым session handle.
 
+## Отказы WSS Upgrade и переподключение
+
+Из каталога с соседними checkout запустите тест шаблона с закреплённым SDK.
+
+```bash
+GOWORK=off go -C outgate-service-template test -race \
+  -tags=outgate_acceptance ./internal/app -run '^TestMilestoneWSSUpgradeRetry$'
+```
+
+Тест поднимает mTLS listener и подтверждает повтор после `429` и `503`, остановку после `401` и `403` и итоговую ошибку безопасности.
+
 ## Обязательные правила и прямые команды
 
 - Из корня: `python3 tests/fixtures/protocol/v1/verify.py`.
