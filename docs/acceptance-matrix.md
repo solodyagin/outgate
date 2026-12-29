@@ -40,7 +40,7 @@
 | 8.1.5 | Атомарная регистрация и причины отказа: credentials, пути, instance, версия и лимиты | 4 | Реестр, SDK register |
 | 8.1.6 | Disconnect, reconnect/restart и отсутствие повторной доставки | 4 | SDK lifecycle |
 | 8.1.7 | Параллелизм, 429, ранний ответ, пустое тело и двунаправленная отмена | 4 | WSS-модель, QUIC spike |
-| 8.1.8 | Большие тела, bounded memory и SSE flush | 4 | QUIC spike, WSS-модель |
+| 8.1.8 | Большие тела, bounded memory и SSE flush | 4 | Публичная [CLI-проверка загрузок](checks.md#большие-загрузки-через-публичный-https-cli) по QUIC и WSS, WSS backpressure и SSE в loopback. Остаётся нагрузочный профиль. |
 | 8.1.9 | Медленный WSS stream и прогресс управления | 4 | WSS state/credit, остаётся сквозной сценарий медленного потребителя |
 | 8.1.10 | Выбор listener/transport, недоступные UDP/WSS/TLS и отсутствие fallback | 4 | Конфигурация, smoke-тесты |
 | 8.1.11 | Request ID, forwarded/trace headers и безопасные логи | 4 | — |

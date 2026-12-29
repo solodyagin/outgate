@@ -27,6 +27,7 @@ type MilestoneJWTFiles struct {
 	BrowserSSE                       bool
 	BrowserWebSocket                 bool
 	WSS                              bool
+	MixedUpload                      bool
 }
 
 type milestoneJWT struct {

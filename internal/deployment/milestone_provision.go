@@ -44,7 +44,7 @@ func ProvisionMixedMilestone(ctx context.Context, directory, https, quic, servic
 
 func ProvisionProtectedMilestone(ctx context.Context, directory, https, quic, serviceHTTPS, artifactPath, callerArtifact string, jwt MilestoneJWTFiles) error {
 	managed := jwt.JWKSURL != "" && jwt.JWKSCA != ""
-	if callerArtifact == "" || jwt.Issuer == "" || jwt.AccessKey == "" ||
+	if jwt.WSS && jwt.MixedUpload || callerArtifact == "" || jwt.Issuer == "" || jwt.AccessKey == "" ||
 		(jwt.JWKSURL == "") != (jwt.JWKSCA == "") || (jwt.DelegationKey == "") != managed {
 		return ErrMilestone
 	}
@@ -81,7 +81,11 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	until := time.Now().UTC().Truncate(time.Second).Add(45 * time.Minute)
 	c := MilestoneInstallation{Profile: MilestoneProfile, HTTPS: https, QUIC: quic, ServiceHTTPS: serviceHTTPS, ValidUntil: until, MinimumRevision: 4}
 	if jwt != nil {
-		c.WSS = jwt.WSS
+		c.MixedUpload = jwt.MixedUpload
+		c.WSS = jwt.WSS || c.MixedUpload
+		if c.MixedUpload {
+			c.MinimumRevision++
+		}
 	}
 	var callerDigest string
 	if callerArtifact != "" {
@@ -184,7 +188,7 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	if err = write("ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})); err != nil {
 		return err
 	}
-	issue := func(serial int64, service, instance string, server bool) (*x509.Certificate, error) {
+	issue := func(serial int64, service, instance, dir string, server bool) (*x509.Certificate, error) {
 		public, private, e := ed25519.GenerateKey(rand.Reader)
 		if e != nil {
 			return nil, e
@@ -216,25 +220,39 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		}
 		defer clear(encoded)
 		chain := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...)
-		if e = write(prefix+".pem", chain); e != nil {
+		if e = write(filepath.Join(dir, prefix+".pem"), chain); e != nil {
 			return nil, e
 		}
-		if e = write(prefix+"-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encoded})); e != nil {
+		if e = write(filepath.Join(dir, prefix+"-key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encoded})); e != nil {
 			return nil, e
 		}
 		return x509.ParseCertificate(der)
 	}
-	gatewayLeaf, err := issue(2, "gateway", "gateway-1", true)
+	gatewayLeaf, err := issue(2, "gateway", "gateway-1", "", true)
 	if err != nil {
 		return err
 	}
-	leaf, err := issue(3, "demo", "demo-1", false)
+	leaf, err := issue(3, "demo", "demo-1", "", false)
 	if err != nil {
 		return err
+	}
+	const replicaDir = "wss-replica"
+	var replicaLeaf *x509.Certificate
+	if c.MixedUpload {
+		if err = os.Mkdir(filepath.Join(root, replicaDir), 0700); err != nil {
+			return err
+		}
+		if err = write(filepath.Join(replicaDir, "ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})); err != nil {
+			return err
+		}
+		replicaLeaf, err = issue(6, "demo", "demo-2", replicaDir, false)
+		if err != nil {
+			return err
+		}
 	}
 	var callerLeaf *x509.Certificate
 	if callerDigest != "" {
-		callerLeaf, err = issue(4, "caller", "caller-1", false)
+		callerLeaf, err = issue(4, "caller", "caller-1", "", false)
 		if err != nil {
 			return err
 		}
@@ -244,10 +262,16 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		if _, err = rand.Read(secret[:]); err != nil {
 			return err
 		}
-		if err = write(name, []byte(base64.StdEncoding.EncodeToString(secret[:]))); err != nil {
+		key := []byte(base64.StdEncoding.EncodeToString(secret[:]))
+		clear(secret[:])
+		err = write(name, key)
+		if err == nil && replicaLeaf != nil && name == "recipient.key" {
+			err = write(filepath.Join(replicaDir, name), key)
+		}
+		clear(key)
+		if err != nil {
 			return err
 		}
-		clear(secret[:])
 	}
 	control, routes, replayConfig := milestoneState(root, c)
 	if publisherDigest != "" {
@@ -269,16 +293,27 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		id, e := uuid.NewV7()
 		return controlstate.Change{OperationID: id.String(), Actor: "operator:milestone-provision", ExpectedRevision: revision, Reason: "explicit isolated demo installation"}, e
 	}
-	spki := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-
-	ch, err := change()
+	issueServiceGrant := func(leaf *x509.Certificate, instance string) (controlstate.IssuedGrant, error) {
+		ch, err := change()
+		if err != nil {
+			return controlstate.IssuedGrant{}, err
+		}
+		spki := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+		return store.IssueGrant(ctx, ch, controlstate.GrantBinding{ServiceID: "demo", InstanceID: instance, Version: "1.0.0",
+			Paths: c.paths(), PathMode: "preserve", SPKI: hex.EncodeToString(spki[:]), ArtifactDigest: artifactDigest, ExpiresAt: until, CredentialGeneration: 1})
+	}
+	grant, err := issueServiceGrant(leaf, "demo-1")
 	if err != nil {
 		return err
 	}
-	grant, err := store.IssueGrant(ctx, ch, controlstate.GrantBinding{ServiceID: "demo", InstanceID: "demo-1", Version: "1.0.0", Paths: c.paths(), PathMode: "preserve", SPKI: hex.EncodeToString(spki[:]), ArtifactDigest: artifactDigest, ExpiresAt: until, CredentialGeneration: 1})
-	if err != nil {
-		return err
+	var replicaGrant controlstate.IssuedGrant
+	if replicaLeaf != nil {
+		replicaGrant, err = issueServiceGrant(replicaLeaf, "demo-2")
+		if err != nil {
+			return err
+		}
 	}
+	var ch controlstate.Change
 	var access controlstate.AccessSnapshot
 	var callerGrantID string
 	if callerLeaf != nil {
@@ -301,7 +336,7 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		access.Policies = append(access.Policies, controlstate.AccessPolicy{Caller: "caller", Target: "demo", Paths: []string{"/protected"}, Methods: []string{"GET"}, AllowUserContext: true})
 	}
 	if publisherDigest != "" {
-		publisherLeaf, err := issue(5, milestonePublisher, milestonePublisherInstance, false)
+		publisherLeaf, err := issue(5, milestonePublisher, milestonePublisherInstance, "", false)
 		if err != nil {
 			return err
 		}
@@ -354,64 +389,75 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	if err = replay.InitializeSQLite(ctx, replayConfig); err != nil {
 		return err
 	}
-	// Recipient epoch is pinned from the trusted installation, never learned
-	// from the HTTPS response. It must match the credential source epoch.
-	serviceEpoch := c.ControlEpoch
-	credentialConfig := revocation.CredentialSQLiteConfig{Path: filepath.Join(root, "service-revocations.db"), Epoch: serviceEpoch, ServiceID: "demo", Owners: control.CredentialRevocations.Recipients["demo"], Capacity: 1024, MaxBatch: 128}
-	if err = revocation.InitializeCredentialSQLite(ctx, credentialConfig); err != nil {
-		return err
-	}
-	if err = write("grant", []byte(grant.DeploymentGrant)); err != nil {
-		return err
-	}
-	if err = document("credentials.json", map[string]string{"generation": "1", "certificate_file": "service.pem", "private_key_file": "service-key.pem", "deployment_grant_file": "grant"}); err != nil {
-		return err
-	}
-	caps := v1.BaselineCapabilities()
-	registration := v1.Register{Type: "register", ProtocolVersion: 1, ProtocolMinor: 1, Capabilities: caps, RequiredCapabilities: caps, ServiceID: "demo", InstanceID: "demo-1", Version: "1.0.0", Paths: c.paths(), PathMode: "preserve", MaxConcurrentRequests: 16, ReadinessCheckConfigured: true}
-	serviceConfig := map[string]any{"profile": c.Profile, "artifact_digest": artifactDigest, "address": quic, "revocation_endpoint": "https://" + serviceHTTPS + "/outgate/revocations", "server_name": hostMilestone(quic), "trust_domain": "outgate.test", "registration": registration, "grant_id": grant.Record.GrantID, "valid_until": until, "revocation_epoch": serviceEpoch}
-	if callerLeaf != nil {
-		recipientReplay := replay.SQLiteConfig{Path: filepath.Join(root, "service-replay.db"), Namespace: "outgate:recipient:demo", Capacity: 2000, CallerCapacity: 1000, AdmittedRPS: 2, AdmittedBurst: 8}
-		if _, err = rand.Read(recipientReplay.Epoch[:]); err != nil {
+	writeService := func(dir, instance string, grant controlstate.IssuedGrant, useWSS bool) error {
+		// Recipient epoch is pinned from the trusted installation, never learned
+		// from the HTTPS response. It must match the credential source epoch.
+		serviceEpoch := c.ControlEpoch
+		credentialConfig := revocation.CredentialSQLiteConfig{Path: filepath.Join(root, dir, "service-revocations.db"), Epoch: serviceEpoch, ServiceID: "demo", Owners: control.CredentialRevocations.Recipients["demo"], Capacity: 1024, MaxBatch: 128}
+		if err = revocation.InitializeCredentialSQLite(ctx, credentialConfig); err != nil {
 			return err
 		}
-		if err = replay.InitializeSQLite(ctx, recipientReplay); err != nil {
+		if err = write(filepath.Join(dir, "grant"), []byte(grant.DeploymentGrant)); err != nil {
 			return err
 		}
-		gatewaySPKI := sha256.Sum256(gatewayLeaf.RawSubjectPublicKeyInfo)
-		serviceConfig["mixed"] = map[string]any{
-			"gateway_spki": gatewaySPKI, "gateway_serial": gatewayLeaf.SerialNumber.Text(16),
-			"caller_grant_id": callerGrantID, "replay_epoch": recipientReplay.Epoch,
-		}
-	}
-	if c.JWT != nil {
-		if err = revocation.InitializeSQLite(ctx, revocation.SQLiteConfig{
-			Path: filepath.Join(root, "service-users.db"), ServiceID: "demo", Epoch: serviceEpoch, Capacity: 128, MaxBatch: 128,
-		}); err != nil {
+		if err = document(filepath.Join(dir, "credentials.json"), map[string]string{"generation": "1", "certificate_file": "service.pem", "private_key_file": "service-key.pem", "deployment_grant_file": "grant"}); err != nil {
 			return err
 		}
-		jwtConfig := map[string]any{"issuer": c.JWT.Issuer, "access_key": accessKey}
-		if c.JWT.BrowserSSE {
-			jwtConfig["browser_sse"] = true
-		}
-		if c.JWT.BrowserWebSocket {
-			jwtConfig["browser_websocket"] = true
-		}
-		if c.JWT.JWKSURL == "" {
-			jwtConfig["delegation_key"] = c.JWT.DelegationKey
-		} else {
-			if err = write("issuer-jwks-ca.pem", issuerRoots); err != nil {
+		caps := v1.BaselineCapabilities()
+		registration := v1.Register{Type: "register", ProtocolVersion: 1, ProtocolMinor: 1, Capabilities: caps, RequiredCapabilities: caps, ServiceID: "demo", InstanceID: instance, Version: "1.0.0", Paths: c.paths(), PathMode: "preserve", MaxConcurrentRequests: 16, ReadinessCheckConfigured: true}
+		serviceConfig := map[string]any{"profile": c.Profile, "artifact_digest": artifactDigest, "address": quic, "revocation_endpoint": "https://" + serviceHTTPS + "/outgate/revocations", "server_name": hostMilestone(quic), "trust_domain": "outgate.test", "registration": registration, "grant_id": grant.Record.GrantID, "valid_until": until, "revocation_epoch": serviceEpoch}
+		if callerLeaf != nil {
+			recipientReplay := replay.SQLiteConfig{Path: filepath.Join(root, dir, "service-replay.db"), Namespace: "outgate:recipient:demo", Capacity: 2000, CallerCapacity: 1000, AdmittedRPS: 2, AdmittedBurst: 8}
+			if _, err = rand.Read(recipientReplay.Epoch[:]); err != nil {
 				return err
 			}
-			jwtConfig["jwks_url"] = c.JWT.JWKSURL
+			if err = replay.InitializeSQLite(ctx, recipientReplay); err != nil {
+				return err
+			}
+			gatewaySPKI := sha256.Sum256(gatewayLeaf.RawSubjectPublicKeyInfo)
+			serviceConfig["mixed"] = map[string]any{
+				"gateway_spki": gatewaySPKI, "gateway_serial": gatewayLeaf.SerialNumber.Text(16),
+				"caller_grant_id": callerGrantID, "replay_epoch": recipientReplay.Epoch,
+			}
 		}
-		serviceConfig["jwt"] = jwtConfig
+		if c.JWT != nil {
+			if err = revocation.InitializeSQLite(ctx, revocation.SQLiteConfig{
+				Path: filepath.Join(root, dir, "service-users.db"), ServiceID: "demo", Epoch: serviceEpoch, Capacity: 128, MaxBatch: 128,
+			}); err != nil {
+				return err
+			}
+			jwtConfig := map[string]any{"issuer": c.JWT.Issuer, "access_key": accessKey}
+			if c.JWT.BrowserSSE {
+				jwtConfig["browser_sse"] = true
+			}
+			if c.JWT.BrowserWebSocket {
+				jwtConfig["browser_websocket"] = true
+			}
+			if c.JWT.JWKSURL == "" {
+				jwtConfig["delegation_key"] = c.JWT.DelegationKey
+			} else {
+				if err = write(filepath.Join(dir, "issuer-jwks-ca.pem"), issuerRoots); err != nil {
+					return err
+				}
+				jwtConfig["jwks_url"] = c.JWT.JWKSURL
+			}
+			serviceConfig["jwt"] = jwtConfig
+		}
+		if useWSS {
+			serviceConfig["wss"] = true
+		}
+		if c.MixedUpload {
+			serviceConfig["mixed_upload"] = true
+		}
+		return document(filepath.Join(dir, "service.json"), serviceConfig)
 	}
-	if c.WSS {
-		serviceConfig["wss"] = true
-	}
-	if err = document("service.json", serviceConfig); err != nil {
+	if err = writeService("", "demo-1", grant, c.WSS && !c.MixedUpload); err != nil {
 		return err
+	}
+	if replicaLeaf != nil {
+		if err = writeService(replicaDir, "demo-2", replicaGrant, true); err != nil {
+			return err
+		}
 	}
 	return document("gateway.json", c)
 }

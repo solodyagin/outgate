@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/quic-go/quic-go v0.65.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
-	github.com/solodyagin/outgate-sdk v0.0.0-20261229115257-b0fd5805b4d8
+	github.com/solodyagin/outgate-sdk v0.0.0-20261229211120-4a49e0fe6819
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0

@@ -30,6 +30,7 @@ import (
 
 const MilestoneProfile = "public-http-milestone-v1"
 const mixedMilestoneProfile = "mixed-http-milestone-v1"
+const milestoneUploadPath = "/upload"
 
 var ErrMilestone = errors.New("outgate: HTTP milestone unavailable")
 
@@ -41,6 +42,7 @@ type MilestoneInstallation struct {
 	HTTPS           string        `json:"https"`
 	QUIC            string        `json:"quic"`
 	WSS             bool          `json:"wss,omitempty"`
+	MixedUpload     bool          `json:"mixed_upload,omitempty"`
 	ServiceHTTPS    string        `json:"service_https"`
 	ControlEpoch    [32]byte      `json:"control_epoch"`
 	ReplayEpoch     [32]byte      `json:"replay_epoch"`
@@ -55,6 +57,9 @@ func (c MilestoneInstallation) paths() []string {
 		return paths
 	}
 	paths = append(paths, "/protected")
+	if c.MixedUpload {
+		paths = append(paths, milestoneUploadPath)
+	}
 	if c.JWT != nil {
 		if c.JWT.BrowserSSE {
 			paths = append(paths, milestoneBrowserEvents)
@@ -74,7 +79,7 @@ func loopbackAddress(address string) bool {
 }
 
 func (c MilestoneInstallation) validate() error {
-	if (c.Profile != MilestoneProfile && c.Profile != mixedMilestoneProfile && c.Profile != protectedMilestoneProfile) ||
+	if c.MixedUpload && (c.JWT == nil || !c.WSS) || (c.Profile != MilestoneProfile && c.Profile != mixedMilestoneProfile && c.Profile != protectedMilestoneProfile) ||
 		(c.Profile == protectedMilestoneProfile) != (c.JWT != nil) || !loopbackAddress(c.HTTPS) || !loopbackAddress(c.QUIC) || !loopbackAddress(c.ServiceHTTPS) || c.HTTPS == c.ServiceHTTPS || c.ControlEpoch == ([32]byte{}) || c.ReplayEpoch == ([32]byte{}) || c.ControlEpoch == c.ReplayEpoch || c.MinimumRevision == 0 || !time.Now().Before(c.ValidUntil) {
 		return ErrMilestone
 	}
@@ -129,6 +134,9 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 		var jwtFields map[string]json.RawMessage
 		expectedFields := 9
 		if c.WSS {
+			expectedFields++
+		}
+		if c.MixedUpload {
 			expectedFields++
 		}
 		if len(fields) != expectedFields || json.Unmarshal(fields["jwt"], &jwtFields) != nil || jwtFields["issuer"] == nil ||
@@ -257,7 +265,8 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 			Authorize: func(ctx context.Context, peer servicecall.Peer, grant controlstate.GrantRecord) (time.Time, error) {
 				// This immutable installation grants only this exact peer read permission.
 				// Endpoint independently rechecks real mTLS, grant, source and revocations.
-				if peer.ServiceID != "demo" || peer.InstanceID != "demo-1" || grant.CredentialGeneration != 1 {
+				knownInstance := peer.InstanceID == "demo-1" || c.MixedUpload && peer.InstanceID == "demo-2"
+				if peer.ServiceID != "demo" || !knownInstance || grant.CredentialGeneration != 1 {
 					return time.Time{}, servicecall.ErrForbidden
 				}
 				return ring.Health(ctx)
@@ -323,7 +332,11 @@ func RunMilestone(ctx context.Context, name string) (failure error) {
 	paths := c.paths()
 	original := public.Handler
 	public.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !slices.Contains(paths, r.URL.Path) || r.Method != "GET" ||
+		allowedMethod := r.Method == http.MethodGet
+		if r.URL.Path == milestoneUploadPath {
+			allowedMethod = c.MixedUpload && r.Method == http.MethodPost
+		}
+		if !slices.Contains(paths, r.URL.Path) || !allowedMethod ||
 			(r.Header.Get("Upgrade") != "" && r.URL.Path != milestoneBrowserSocket) {
 			http.NotFound(w, r)
 			return

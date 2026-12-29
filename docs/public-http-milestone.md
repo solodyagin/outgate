@@ -344,4 +344,15 @@ python3 -B tests/milestone_e2e.py --transport wss --websocket-drain
 python3 -B tests/milestone_e2e.py --transport wss --websocket-service-drain-revoke
 ```
 
+### Большие загрузки через смешанный транспортный пул
+
+Параметр `-mixed-upload` при provisioning защищённого loopback-профиля добавляет
+`POST /upload`. Первая реплика `demo-1` использует QUIC, вторая `demo-2`
+использует WSS. У реплик отдельные сертификаты, grants и локальные SQLite
+хранилища. Конфигурация второй реплики находится в `wss-replica/service.json`.
+
+Обработчик принимает до 16 МиБ и возвращает идентификатор реплики, размер тела и
+SHA-256. Скрипт `tests/milestone_e2e.py --mixed-upload` проверяет загрузку 2 МиБ
+через каждый транспорт при обоих вариантах HTTP/1.1 framing.
+
 Общий прогресс и точные результаты описаны в [статусе реализации](implementation-status.md).

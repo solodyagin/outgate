@@ -57,6 +57,31 @@ GOWORK=off go -C outgate-service-template test -race \
 
 Тест поднимает mTLS listener и подтверждает повтор после `429` и `503`, остановку после `401` и `403` и итоговую ошибку безопасности.
 
+## Загрузка HTTP-тела по WSS
+
+Из каталога с соседними checkout:
+
+```bash
+GOWORK=off go -C outgate-sdk test -race ./transport/wss \
+  -run '^(TestEarlyResponseStopsWSSUpload|TestLargeWSSUploadBackpressure|TestWSSRejectsAmbiguousUploadFraming)$'
+```
+
+Тесты используют HTTPS reverse proxy и обратный WSS с mTLS. Они проверяют потоковые тела с заданной длиной и chunked framing, заполнение окна, прогресс соседнего запроса и drain, отмену запроса при раннем ответе и отказ при неоднозначном framing.
+
+## Большие загрузки через публичный HTTPS CLI
+
+Из корня шлюза, с соседним checkout шаблона:
+
+```bash
+GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload
+```
+
+Сценарий собирает CLI с закреплённым SDK, создаёт loopback-установку и запускает
+шлюз и две реплики одного сервиса. После штатного 120-секундного восстановления
+отправляет через публичный HTTPS по две загрузки размером 2 МиБ с
+`Content-Length` и с chunked HTTP/1.1. Для каждого вида framing проверяет
+идентификаторы QUIC- и WSS-реплик, полный размер и SHA-256 на стороне обработчика.
+
 ## Обязательные правила и прямые команды
 
 - Из корня: `python3 tests/fixtures/protocol/v1/verify.py`.

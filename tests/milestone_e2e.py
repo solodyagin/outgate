@@ -6,6 +6,8 @@ Binaries, credentials, databases and logs stay in a private temporary directory.
 """
 import argparse
 from contextlib import ExitStack, closing
+from hashlib import sha256
+from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -19,6 +21,50 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+
+def check_mixed_uploads(public, trusted, running, wss_log):
+    replicas = {b"demo-1", b"demo-2"}
+
+    def upload(payload, chunked=False):
+        with closing(HTTPSConnection(public, context=trusted, timeout=10)) as connection:
+            if chunked:
+                view = memoryview(payload)
+                chunks = (view[offset:offset+65536] for offset in range(0, len(view), 65536))
+                connection.request("POST", "/upload", body=chunks, encode_chunked=True)
+            else:
+                connection.request("POST", "/upload", body=payload)
+            with connection.getresponse() as response:
+                return response.status, response.read(4096)
+
+    deadline = time.monotonic()+30
+    seen = set()
+    empty_digest = sha256(b"").hexdigest().encode()
+    while seen != replicas:
+        assert all(process.poll() is None for process in running), "a process exited before both replicas became ready"
+        status, receipt = upload(b"")
+        assert status == 200, f"upload probe returned HTTP {status}"
+        instance, count, digest = receipt.split()
+        assert instance in replicas and count == b"0" and digest == empty_digest, "invalid upload probe receipt"
+        seen.add(instance)
+        assert time.monotonic() < deadline, "the mixed pool did not serve both replicas"
+        if seen != replicas:
+            time.sleep(.25)
+    assert "service: WSS milestone ready" in wss_log.read_text(encoding="utf-8"), "WSS readiness was not observed"
+
+    payload = bytes(range(256)) * 8192
+    expected = [str(len(payload)).encode(), sha256(payload).hexdigest().encode()]
+    for chunked in (False, True):
+        seen = set()
+        for _ in range(2):
+            status, receipt = upload(payload, chunked)
+            assert status == 200, f"large upload returned HTTP {status}"
+            instance, *proof = receipt.split()
+            assert instance in replicas and proof == expected, "upload receipt does not match the full payload"
+            seen.add(instance)
+        assert seen == replicas, "round-robin did not send an upload to each replica"
+        framing = "chunked HTTP/1.1" if chunked else "Content-Length"
+        print(f"PASS public HTTPS POST /upload, {framing}, 2 MiB verified by both QUIC and WSS replicas", flush=True)
 
 
 def main():
@@ -37,16 +83,19 @@ def main():
     lifecycle.add_argument("--websocket-drain", action="store_true", help="drain the gateway with two active public WebSockets")
     lifecycle.add_argument("--websocket-service-drain", action="store_true", help="drain the service with two active public WebSockets")
     lifecycle.add_argument("--websocket-service-drain-revoke", action="store_true", help="revoke one WebSocket session while the service is draining")
+    lifecycle.add_argument("--mixed-upload", action="store_true", help="check large public HTTPS uploads through QUIC and WSS replicas")
     args = parser.parse_args()
+    if args.mixed_upload and args.transport != "quic":
+        parser.error("--mixed-upload selects both transports")
     service_drain = args.websocket_service_drain or args.websocket_service_drain_revoke
     websocket_drain = args.websocket_drain or service_drain
-    if args.revocations or args.managed_jwks or args.browser_sse or args.browser_websocket or websocket_drain:
+    if args.revocations or args.managed_jwks or args.browser_sse or args.browser_websocket or websocket_drain or args.mixed_upload:
         if args.mixed:
             parser.error("issuer lifecycle checks require the protected profile")
         args.protected = True
     if args.transport == "wss" and not args.protected:
         parser.error("the WSS milestone requires the protected profile")
-    carrier = "WSS" if args.transport == "wss" else "native QUIC/HTTP3"
+    carrier = "QUIC/WSS pool" if args.mixed_upload else ("WSS" if args.transport == "wss" else "native QUIC/HTTP3")
     gateway = Path(__file__).resolve().parents[1]
     template = (args.template or gateway.parent / "outgate-service-template").resolve()
     env = dict(os.environ, GOWORK="off")
@@ -121,6 +170,8 @@ def main():
             provision += ["-issuer-publisher-binary", str(caller_bin)]
         if args.transport == "wss":
             provision += ["-wss"]
+        if args.mixed_upload:
+            provision += ["-mixed-upload"]
         if args.browser_sse:
             provision += ["-browser-sse"]
         if args.browser_websocket or websocket_drain:
@@ -156,6 +207,9 @@ def main():
                 return error.code, error.read(4096)
 
         with (work / "gateway.log").open("w+") as gateway_log, (work / "service.log").open("w+") as service_log:
+            replica_log_path = work / "wss-replica.log"
+            replica_log = cleanup.enter_context(replica_log_path.open("w+")) if args.mixed_upload else None
+
             def start_pair():
                 services = []
                 start = time.monotonic()
@@ -180,6 +234,10 @@ def main():
                     raise AssertionError("untrusted CA accepted")
                 services.append(subprocess.Popen([str(service_bin), "serve-milestone", "-config", str(installation / "service.json")], stdout=service_log, stderr=service_log, env=env))
                 processes.append(services[1])
+                if replica_log is not None:
+                    replica = subprocess.Popen([str(service_bin), "serve-milestone", "-config", str(installation / "wss-replica/service.json")], stdout=replica_log, stderr=replica_log, env=env)
+                    services.append(replica)
+                    processes.append(replica)
                 deadline = start+180
                 while True:
                     assert all(p.poll() is None for p in services), "a process exited before handler readiness"
@@ -195,8 +253,10 @@ def main():
                 return services
 
             def stop_pair(services):
-                services[1].send_signal(signal.SIGTERM)
-                assert services[1].wait(timeout=35) == 0, "service shutdown failed"
+                for peer in services[1:]:
+                    peer.send_signal(signal.SIGTERM)
+                for peer in services[1:]:
+                    assert peer.wait(timeout=35) == 0, "service shutdown failed"
                 assert request()[0] == 503, "disconnected route used fallback"
                 services[0].send_signal(signal.SIGTERM)
                 assert services[0].wait(timeout=35) == 0, "gateway shutdown failed"
@@ -213,7 +273,9 @@ def main():
                     with (work / "service.log").open() as evidence:
                         assert "service: WSS milestone ready" in evidence.read(4096)
                 print(f"PASS HTTPS -> {carrier} -> template handler; real recovery barrier", flush=True)
-                if args.mixed or args.protected:
+                if args.mixed_upload:
+                    check_mixed_uploads(public, trusted, running, replica_log_path)
+                elif args.mixed or args.protected:
                     assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
                     exercise = [str(caller_bin), str(installation), service]
                     if args.protected:
@@ -270,7 +332,10 @@ def main():
                     stop_pair(running)
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:
-                for label, log in [("gateway", gateway_log), ("service", service_log)]:
+                logs = [("gateway", gateway_log), ("service", service_log)]
+                if replica_log is not None:
+                    logs.append(("wss-replica", replica_log))
+                for label, log in logs:
                     log.seek(0)
                     print(f"{label} diagnostics: {log.read(4096)}", flush=True)
                 raise

@@ -36,6 +36,7 @@ func run(args []string) error {
 		jwksCA := flags.String("jwt-jwks-ca", "", "PEM CA bundle for the delegation JWKS server")
 		publisher := flags.String("issuer-publisher-binary", "", "built issuer publisher, enables session revocation in the protected profile")
 		browserSSE := flags.Bool("browser-sse", false, "enable protected browser SSE on /protected/events")
+		mixedUpload := flags.Bool("mixed-upload", false, "provision QUIC and WSS replicas with a bounded upload route")
 		wss := flags.Bool("wss", false, "use the WSS carrier for the protected milestone")
 		browserWebSocket := flags.Bool("browser-websocket", false, "enable protected WebSocket on /protected/socket")
 		directory := flags.String("dir", "", "new private installation directory")
@@ -46,11 +47,11 @@ func run(args []string) error {
 			return deployment.ErrMilestone
 		}
 		provision := deployment.ProvisionMilestone
-		if *issuer != "" || *accessKey != "" || *delegationKey != "" || *publisher != "" || *jwksURL != "" || *jwksCA != "" || *browserSSE || *browserWebSocket || *wss {
+		if *issuer != "" || *accessKey != "" || *delegationKey != "" || *publisher != "" || *jwksURL != "" || *jwksCA != "" || *browserSSE || *browserWebSocket || *wss || *mixedUpload {
 			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {
 				return deployment.ProvisionProtectedMilestone(ctx, dir, public, quic, signed, service, *caller,
 					deployment.MilestoneJWTFiles{Issuer: *issuer, AccessKey: *accessKey, DelegationKey: *delegationKey,
-						PublisherArtifact: *publisher, JWKSURL: *jwksURL, JWKSCA: *jwksCA, BrowserSSE: *browserSSE, BrowserWebSocket: *browserWebSocket, WSS: *wss})
+						PublisherArtifact: *publisher, JWKSURL: *jwksURL, JWKSCA: *jwksCA, BrowserSSE: *browserSSE, BrowserWebSocket: *browserWebSocket, WSS: *wss, MixedUpload: *mixedUpload})
 			}
 		} else if *caller != "" {
 			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {
