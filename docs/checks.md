@@ -124,6 +124,36 @@ GOWORK=off go test -race ./client -run 'TestServiceHTTP(NoRedirect|DoesNotReplay
 видит ровно один вход для операции, а следующий отдельный подписанный
 запрос проходит через тот же клиент.
 
+## Матрица обрывов HTTP по ТЗ
+
+ТЗ §5.6 допускает новую попытку соединения до передачи первого байта запроса.
+После начала передачи повтор запрещён. В таблице «до отправки» относится
+к проверяемому участку: например, при HTTP/2 reset публичный шлюз уже принял
+заголовки, но ещё ничего не отправил источнику. [ТЗ §5.6 и §8.13.10](requirements.md)
+
+| Участок | До отправки на проверяемом участке | После начала отправки |
+|---|---|---|
+| Публичный HTTP/1.1 → HTTPS-источник | Обрыв TLS на стороне источника при переиспользованном входящем соединении. HTTP 502 и ноль вызовов операции. | Источник теряет ответ после GET, HEAD, OPTIONS или POST с `GetBody` и `Idempotency-Key`. HTTP 502 и один вызов на запрос. |
+| Публичный HTTP/2 → HTTPS-источник | `RST_STREAM` в шлюзе на этапе readiness. Ноль вызовов операции. | `RST_STREAM` после заголовков или после передачи части POST отменяет запрос на источнике. `GOAWAY` при drain сохраняет уже принятый поток. По одному вызову. |
+| Подписанный HTTPS-клиент SDK | Сервер закрывает соединение на ClientHello. `TransportFailure`, ноль вызовов операции и ноль обращений к `GetBody`. | Сервер проверяет подпись и mTLS, получает запрос целиком и теряет ответ. `TransportFailure` и один вызов для GET, HEAD, OPTIONS и POST. |
+| QUIC / HTTP/3 | Обрыв зарегистрированной сессии до запроса. Ноль выделенных ID, вызовов и обращений к `GetBody`. | Удалённый reset после заголовков GET, HEAD, OPTIONS, части тела POST или полного тела POST. Один вызов, ноль обращений к `GetBody`, следующий поток проходит. |
+| WSS | Обрыв зарегистрированной сессии до POST. Ноль вызовов и обращений к `GetBody`. | Обрыв после полного POST в тесте SDK и после 256 КиБ из 2 МиБ в публичном смешанном пуле. Один вызов. |
+
+Из корня шлюза и SDK соответственно:
+
+```bash
+GOWORK=off go test -race ./internal/publichttp -run 'TestFrontend(OriginHandshake|NoReplay|HTTP2Reset)' -count=5
+GOWORK=off go test -race ./client ./transport/quichttp ./transport/wss \
+  -run 'Test(ServiceHTTPHandshakeDisconnect|ServiceHTTPDoesNotReplaySigned|ClosedQUICSession|ResetNeverRetries|WSSDisconnectDoesNotReplay)' -count=8
+```
+
+Неопределённый результат DB commit ведётся отдельно от транспортных обрывов.
+`TestActivationLostCommitResultResyncsCommittedCandidate` проверяет сверку
+фактически сохранённого изменения перед открытием маршрута.
+`TestSDKPublisherLostCommittedReceiptRequiresExactManualRetry` проверяет
+явную повторную отправку управляющей операции с тем же operation ID по
+§3.23. Эти проверки не дают разрешения на повтор бизнес-запроса.
+
 ## Обязательные правила и прямые команды
 
 - Из корня: `python3 tests/fixtures/protocol/v1/verify.py`.

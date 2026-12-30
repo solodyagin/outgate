@@ -20,12 +20,19 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-func retryTestServer(t *testing.T, origin http.Handler) (*http.Server, string, *x509.CertPool) {
+func retryTestServer(t *testing.T, origin http.Handler, ready func(context.Context) error, handshake func(*tls.ClientHelloInfo) (*tls.Config, error)) (*http.Server, string, *x509.CertPool) {
 	t.Helper()
 	upstream := httptest.NewUnstartedServer(origin)
 	upstream.EnableHTTP2 = true
+	upstream.TLS = &tls.Config{GetConfigForClient: handshake}
+	if ready == nil {
+		ready = func(context.Context) error { return nil }
+	}
 	upstream.StartTLS()
-	t.Cleanup(upstream.Close)
+	t.Cleanup(func() {
+		upstream.CloseClientConnections()
+		upstream.Close()
+	})
 	upstreamRoots := x509.NewCertPool()
 	upstreamRoots.AddCert(upstream.Certificate())
 	cert, roots := nativeCertificate(t)
@@ -43,7 +50,7 @@ func retryTestServer(t *testing.T, origin http.Handler) (*http.Server, string, *
 	server, err := NewServer(Config{
 		Certificate: cert, CertificateUntil: cert.Leaf.NotAfter,
 		Authorities: []string{addr}, Upstream: upstream.URL, UpstreamRoots: upstreamRoots, UpstreamRootsUntil: time.Now().Add(time.Hour),
-		Routes: routes, Ready: func(context.Context) error { return nil },
+		Routes: routes, Ready: ready,
 		FrontendCSP: "script-src 'self'; connect-src 'self'; frame-ancestors 'none'", ReadHeaderTimeout: time.Second,
 		MaxHeaderBytes: 32768, MaxHeaderFields: 100, MaxRequestLineBytes: 8192,
 	})
@@ -60,6 +67,50 @@ func retryTestServer(t *testing.T, origin http.Handler) (*http.Server, string, *
 		<-done
 	})
 	return server, addr, roots
+}
+
+func TestFrontendOriginHandshakeDisconnectBeforeRequest(t *testing.T) {
+	var handshakes, operations, probes atomic.Int32
+	_, addr, roots := retryTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/operation" {
+			operations.Add(1)
+		} else {
+			probes.Add(1)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}), nil, func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		if handshakes.Add(1) == 2 {
+			_ = hello.Conn.Close()
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, nil
+	})
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	for _, path := range []string{"/probe", "/operation", "/probe"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+path, nil)
+		require(t, err)
+		want := http.StatusNoContent
+		var reused bool
+		if path == "/operation" {
+			want = http.StatusBadGateway
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+			}))
+		}
+		response, err := client.Do(req)
+		require(t, err)
+		_, err = io.Copy(io.Discard, response.Body)
+		require(t, err)
+		require(t, response.Body.Close())
+		if response.ProtoMajor != 1 || response.StatusCode != want || (path == "/operation" && !reused) {
+			t.Fatalf("%s: protocol=%s status=%d want=%d reused=%t", path, response.Proto, response.StatusCode, want, reused)
+		}
+	}
+	if handshakes.Load() != 3 || operations.Load() != 0 || probes.Load() != 2 {
+		t.Fatalf("handshakes=%d operations=%d probes=%d", handshakes.Load(), operations.Load(), probes.Load())
+	}
 }
 
 func TestFrontendNoReplayAfterOriginCloseOnReusedHTTP1(t *testing.T) {
@@ -91,7 +142,7 @@ func TestFrontendNoReplayAfterOriginCloseOnReusedHTTP1(t *testing.T) {
 				}
 				// The origin received the operation but lost its response.
 				panic(http.ErrAbortHandler)
-			}))
+			}), nil, nil)
 			protocols := new(http.Protocols)
 			protocols.SetHTTP1(true)
 			transport := &http.Transport{Protocols: protocols, TLSClientConfig: &tls.Config{RootCAs: roots}}
@@ -131,12 +182,22 @@ func TestFrontendNoReplayAfterOriginCloseOnReusedHTTP1(t *testing.T) {
 }
 
 func TestFrontendHTTP2ResetAndGoAwayDoNotReplay(t *testing.T) {
-	for _, fault := range []string{"reset", "goaway"} {
+	for _, fault := range []string{"reset before dispatch", "reset", "reset during upload", "goaway"} {
 		t.Run(fault, func(t *testing.T) {
 			var attempts atomic.Int32
 			entered := make(chan struct{})
 			canceled := make(chan struct{})
 			release := make(chan struct{})
+			var readyCalls atomic.Int32
+			ready := func(ctx context.Context) error {
+				if fault != "reset before dispatch" || readyCalls.Add(1) != 1 {
+					return nil
+				}
+				close(entered)
+				<-ctx.Done()
+				close(canceled)
+				return ctx.Err()
+			}
 			server, addr, roots := retryTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/fresh" {
 					w.WriteHeader(http.StatusNoContent)
@@ -146,14 +207,31 @@ func TestFrontendHTTP2ResetAndGoAwayDoNotReplay(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
+				if fault == "reset before dispatch" {
+					t.Error("canceled request reached the origin")
+					return
+				}
+				if fault == "reset during upload" {
+					prefix := make([]byte, len("prefix"))
+					if _, err := io.ReadFull(r.Body, prefix); err != nil || string(prefix) != "prefix" {
+						t.Errorf("upload prefix = %q, error = %v", prefix, err)
+					}
+				}
 				close(entered)
+				if fault == "reset during upload" {
+					if _, err := io.Copy(io.Discard, r.Body); err == nil {
+						t.Error("reset left the origin with a complete upload")
+					}
+					close(canceled)
+					return
+				}
 				select {
 				case <-r.Context().Done():
 					close(canceled)
 				case <-release:
 					w.WriteHeader(http.StatusNoContent)
 				}
-			}))
+			}), ready, nil)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			conn, err := (&tls.Dialer{Config: &tls.Config{RootCAs: roots, NextProtos: []string{"h2"}}}).DialContext(ctx, "tcp", addr)
@@ -173,15 +251,23 @@ func TestFrontendHTTP2ResetAndGoAwayDoNotReplay(t *testing.T) {
 				t.Helper()
 				var block bytes.Buffer
 				encoder := hpack.NewEncoder(&block)
+				upload := fault == "reset during upload" && path == "/operation"
+				method := http.MethodGet
+				if upload {
+					method = http.MethodPost
+				}
 				for _, field := range []hpack.HeaderField{
-					{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
+					{Name: ":method", Value: method}, {Name: ":scheme", Value: "https"},
 					{Name: ":authority", Value: addr}, {Name: ":path", Value: path},
 				} {
 					require(t, encoder.WriteField(field))
 				}
 				require(t, framer.WriteHeaders(http2.HeadersFrameParam{
-					StreamID: stream, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true,
+					StreamID: stream, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: !upload,
 				}))
+				if upload {
+					require(t, framer.WriteData(stream, false, []byte("prefix")))
+				}
 			}
 			readUntil := func(match func(http2.Frame) bool) {
 				t.Helper()
@@ -230,11 +316,11 @@ func TestFrontendHTTP2ResetAndGoAwayDoNotReplay(t *testing.T) {
 			}
 
 			writeRequest(1, "/operation")
-			wait(entered, "origin handler")
+			wait(entered, "readiness gate or origin handler")
 			switch fault {
-			case "reset":
+			case "reset before dispatch", "reset", "reset during upload":
 				require(t, framer.WriteRSTStream(1, http2.ErrCodeCancel))
-				wait(canceled, "origin cancellation")
+				wait(canceled, "request cancellation")
 				writeRequest(3, "/fresh")
 				expectResponse(3)
 			case "goaway":
@@ -251,8 +337,12 @@ func TestFrontendHTTP2ResetAndGoAwayDoNotReplay(t *testing.T) {
 				expectResponse(1)
 				require(t, <-drained)
 			}
-			if count := attempts.Load(); count != 1 {
-				t.Fatalf("origin attempts = %d, want 1", count)
+			wantAttempts := int32(1)
+			if fault == "reset before dispatch" {
+				wantAttempts = 0
+			}
+			if count := attempts.Load(); count != wantAttempts {
+				t.Fatalf("origin attempts = %d, want %d", count, wantAttempts)
 			}
 		})
 	}
