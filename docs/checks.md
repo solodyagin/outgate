@@ -76,6 +76,8 @@ GOWORK=off go -C outgate-sdk test -race ./transport/wss \
 GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload
 GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload --drop-upload-replica quic
 GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload --drop-upload-replica wss
+GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload --rollout-upload-replica quic
+GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload --rollout-upload-replica wss
 ```
 
 Сценарий собирает CLI с закреплённым SDK, создаёт loopback-установку и запускает
@@ -91,6 +93,16 @@ GOWORK=off python3 -B tests/milestone_e2e.py --mixed-upload --drop-upload-replic
 после чего отдельный POST проверяет доступность оставшейся реплики.
 После остановки стенда журналы должны показать ровно один вход в обработчик
 с токеном прерванного POST, на завершённой реплике.
+
+С `--rollout-upload-replica` сценарий посылает SIGTERM выбранной реплике
+после подтверждённого чтения первых 256 КиБ. Пока исходный POST удерживается
+открытым, три последовательных новых POST должны пройти через готовую
+соседнюю реплику. Затем клиент отправляет оставшиеся байты и проверяет HTTP
+200, идентификатор исходной реплики, размер 2 МиБ и SHA-256. Проверяется
+чистое завершение процесса и возвращение обеих реплик в распределение
+запросов после запуска замены с теми же параметрами и прохождения её
+собственного 120-секундного SQLite recovery. По журналам всех процессов за весь прогон проверяется ровно один вход в обработчик для
+исходного POST.
 
 ## Повторы через публичный HTTPS
 

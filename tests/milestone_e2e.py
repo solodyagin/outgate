@@ -68,42 +68,123 @@ def check_mixed_uploads(public, trusted, running, wss_log):
         print(f"PASS public HTTPS POST /upload, {framing}, 2 MiB verified by both QUIC and WSS replicas", flush=True)
 
 
+def empty_upload(public, trusted):
+    with closing(HTTPSConnection(public, context=trusted, timeout=5)) as connection:
+        connection.request("POST", "/upload", body=b"")
+        with connection.getresponse() as response:
+            return response.status, response.read(4096)
+
+
+def upload_receipt(instance, payload):
+    return [instance, str(len(payload)).encode(), sha256(payload).hexdigest().encode()]
+
+
+def position_upload(public, trusted, sibling):
+    # The next request after the sibling goes to the selected replica.
+    for _ in range(2):
+        status, receipt = empty_upload(public, trusted)
+        assert status == 200, f"upload probe returned HTTP {status}"
+        if receipt.split() == upload_receipt(sibling, b""):
+            return
+    raise AssertionError("could not position the pool on the selected replica")
+
+
+def begin_upload(connection, payload, token, log, running):
+    prefix = 256 << 10
+    connection.putrequest("POST", "/upload")
+    connection.putheader("Content-Length", str(len(payload)))
+    connection.putheader("X-Demo-Upload-Probe", token)
+    connection.endheaders()
+    connection.send(payload[:prefix])
+    checkpoint = f"demo upload {token} consumed {prefix}"
+    deadline = time.monotonic() + 10
+    while checkpoint not in log.read_text(encoding="utf-8"):
+        assert all(peer.poll() is None for peer in running), "a process exited before the upload checkpoint"
+        assert time.monotonic() < deadline, "the selected replica did not consume the upload prefix"
+        time.sleep(.05)
+    return payload[prefix:]
+
+
+def confirm_upload_once(logs, token, target):
+    entered = f"demo upload {token} entered"
+    counts = [path.read_text(encoding="utf-8").count(entered) for path in logs]
+    assert counts[target] == 1 and counts[1-target] == 0, f"unexpected handler entry counts for upload: {counts}"
+
+
+def check_upload_rollout(public, trusted, running, logs, transport, start_replica):
+    target = 0 if transport == "quic" else 1
+    instance = f"demo-{target+1}".encode()
+    sibling = f"demo-{2-target}".encode()
+    token = uuid4().hex
+    payload = bytes(range(256)) * 8192
+    position_upload(public, trusted, sibling)
+    retiring = running[target+1]
+
+    with closing(HTTPSConnection(public, context=trusted, timeout=10)) as connection:
+        tail = begin_upload(connection, payload, token, logs[target], running)
+        retiring.send_signal(signal.SIGTERM)
+        # Consecutive receipts from the sibling show that the retiring
+        # replica stopped participating in the proven round-robin.
+        deadline = time.monotonic() + 10
+        consecutive = 0
+        while consecutive < 3:
+            assert all(peer.poll() is None for peer in running), "a process exited while the upload was still held open"
+            assert time.monotonic() < deadline, "new uploads did not converge on the ready replica"
+            status, receipt = empty_upload(public, trusted)
+            assert status == 200, f"new upload during rollout returned HTTP {status}"
+            if receipt.split() == upload_receipt(sibling, b""):
+                consecutive += 1
+            else:
+                assert receipt.split() == upload_receipt(instance, b""), "unexpected replica receipt"
+                consecutive = 0
+            if consecutive < 3:
+                time.sleep(.05)
+        assert retiring.poll() is None, "retiring replica exited before the upload completed"
+
+        connection.send(tail)
+        with connection.getresponse() as response:
+            assert response.status == 200, f"active upload during rollout returned HTTP {response.status}"
+            assert response.read(4096).split() == upload_receipt(instance, payload), "active upload receipt does not match the full payload and original replica"
+
+    assert retiring.wait(timeout=15) == 0, "retiring replica did not exit cleanly"
+    status, receipt = empty_upload(public, trusted)
+    assert status == 200 and receipt.split() == upload_receipt(sibling, b""), "ready replica did not serve after retirement"
+    print(f"PASS {transport.upper()} drain; active 2 MiB upload completed on the original replica, ready replica served new POSTs", flush=True)
+    replacement_started = time.monotonic()
+    running[target+1] = start_replica(target)
+    # Reopening the replacement's recipient replay store starts a new barrier.
+    deadline = replacement_started + 180
+    seen = set()
+    while seen != {instance, sibling}:
+        assert all(peer.poll() is None for peer in running), "a process exited before the replacement became ready"
+        assert time.monotonic() < deadline, "the replacement never served an upload"
+        status, receipt = empty_upload(public, trusted)
+        assert status == 200, f"new upload during replacement startup returned HTTP {status}"
+        peer, *_ = receipt.split()
+        assert peer in (instance, sibling) and receipt.split() == upload_receipt(peer, b""), "invalid replacement probe receipt"
+        if peer == instance:
+            assert time.monotonic() - replacement_started >= 119, "replacement bypassed the 120s recovery barrier"
+        seen.add(peer)
+        if seen != {instance, sibling}:
+            time.sleep(.5)
+
+    def confirm_no_retry():
+        confirm_upload_once(logs, token, target)
+        print(f"PASS {transport.upper()} rollout; original replica completed 2 MiB once, ready replica served new POSTs during drain, replacement rejoined", flush=True)
+
+    return confirm_no_retry
+
+
 def check_upload_disconnect(public, trusted, running, logs, transport):
     target = 0 if transport == "quic" else 1
     survivor = f"demo-{2-target}".encode()
     token = uuid4().hex
-    entered = f"demo upload {token} entered"
-    checkpoint = f"demo upload {token} consumed {256 << 10}"
-
-    def probe():
-        with closing(HTTPSConnection(public, context=trusted, timeout=5)) as connection:
-            connection.request("POST", "/upload", body=b"")
-            with connection.getresponse() as response:
-                return response.status, response.read(4096)
-
-    # With both replicas ready, the next request after the sibling goes to
-    # the selected victim. The victim's log confirms the actual dispatch.
-    for _ in range(2):
-        status, receipt = probe()
-        assert status == 200, f"upload probe returned HTTP {status}"
-        if receipt.split()[0] == survivor:
-            break
-    else:
-        raise AssertionError("could not position the pool on the selected replica")
+    payload = bytes(range(256)) * 8192
+    position_upload(public, trusted, survivor)
 
     # Killing a QUIC process can leave the peer waiting for its idle timeout.
     with closing(HTTPSConnection(public, context=trusted, timeout=65)) as connection:
-        connection.putrequest("POST", "/upload")
-        connection.putheader("Content-Length", str(2 << 20))
-        connection.putheader("X-Demo-Upload-Probe", token)
-        connection.endheaders()
-        connection.send(bytes(range(256)) * 1024)
-        deadline = time.monotonic() + 10
-        while checkpoint not in logs[target].read_text(encoding="utf-8"):
-            assert all(peer.poll() is None for peer in running), "a process exited before the upload checkpoint"
-            assert time.monotonic() < deadline, "the selected replica did not consume the upload prefix"
-            time.sleep(.05)
-
+        tail = begin_upload(connection, payload, token, logs[target], running)
         victim = running[target+1]
         victim.kill()
         assert victim.wait(timeout=5) != 0, "replica did not exit abruptly"
@@ -111,7 +192,7 @@ def check_upload_disconnect(public, trusted, running, logs, transport):
         # Finish sending only after the crash. The gateway can close its
         # request reader as soon as it detects the broken tunnel.
         try:
-            connection.send(bytes((2 << 20) - (256 << 10)))
+            connection.send(tail)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
             pass
         with connection.getresponse() as response:
@@ -123,17 +204,16 @@ def check_upload_disconnect(public, trusted, running, logs, transport):
     deadline = time.monotonic() + 30
     while True:
         assert running[0].poll() is None and running[2-target].poll() is None, "gateway or surviving replica exited"
-        status, receipt = probe()
+        status, receipt = empty_upload(public, trusted)
         if status == 200:
-            assert receipt.split() == [survivor, b"0", sha256(b"").hexdigest().encode()], "unexpected surviving replica receipt"
+            assert receipt.split() == upload_receipt(survivor, b""), "unexpected surviving replica receipt"
             break
         assert status in (502, 503), f"unexpected status while removing failed replica: HTTP {status}"
         assert time.monotonic() < deadline, "the surviving replica never served a fresh request"
         time.sleep(.25)
 
     def confirm_no_retry():
-        counts = [path.read_text(encoding="utf-8").count(entered) for path in logs]
-        assert counts[target] == 1 and counts[1-target] == 0, f"unexpected handler entry counts for interrupted upload: {counts}"
+        confirm_upload_once(logs, token, target)
         print(f"PASS {transport.upper()} replica killed mid-upload; HTTP {failure_status}, one handler entry, surviving replica served a fresh POST", flush=True)
 
     return confirm_no_retry
@@ -156,11 +236,14 @@ def main():
     lifecycle.add_argument("--websocket-service-drain", action="store_true", help="drain the service with two active public WebSockets")
     lifecycle.add_argument("--websocket-service-drain-revoke", action="store_true", help="revoke one WebSocket session while the service is draining")
     lifecycle.add_argument("--mixed-upload", action="store_true", help="check large public HTTPS uploads through QUIC and WSS replicas")
-    parser.add_argument("--drop-upload-replica", choices=("quic", "wss"),
+    upload_transition = parser.add_mutually_exclusive_group()
+    upload_transition.add_argument("--drop-upload-replica", choices=("quic", "wss"),
                         help="with --mixed-upload, kill the selected replica after it consumes a POST prefix")
+    upload_transition.add_argument("--rollout-upload-replica", choices=("quic", "wss"),
+                                   help="with --mixed-upload, drain and replace the selected replica mid-upload")
     args = parser.parse_args()
-    if args.drop_upload_replica and not args.mixed_upload:
-        parser.error("--drop-upload-replica requires --mixed-upload")
+    if (args.drop_upload_replica or args.rollout_upload_replica) and not args.mixed_upload:
+        parser.error("upload replica transitions require --mixed-upload")
     if args.mixed_upload and args.transport != "quic":
         parser.error("--mixed-upload selects both transports")
     service_drain = args.websocket_service_drain or args.websocket_service_drain_revoke
@@ -286,6 +369,16 @@ def main():
             replica_log_path = work / "wss-replica.log"
             replica_log = cleanup.enter_context(replica_log_path.open("w+")) if args.mixed_upload else None
 
+            def start_replica(index):
+                config, log = [(installation / "service.json", service_log),
+                               (installation / "wss-replica/service.json", replica_log)][index]
+                process = subprocess.Popen(
+                    [str(service_bin), "serve-milestone", "-config", str(config)],
+                    stdout=log, stderr=log, env=env,
+                )
+                processes.append(process)
+                return process
+
             def start_pair():
                 services = []
                 start = time.monotonic()
@@ -308,12 +401,9 @@ def main():
                     pass
                 else:
                     raise AssertionError("untrusted CA accepted")
-                services.append(subprocess.Popen([str(service_bin), "serve-milestone", "-config", str(installation / "service.json")], stdout=service_log, stderr=service_log, env=env))
-                processes.append(services[1])
+                services.append(start_replica(0))
                 if replica_log is not None:
-                    replica = subprocess.Popen([str(service_bin), "serve-milestone", "-config", str(installation / "wss-replica/service.json")], stdout=replica_log, stderr=replica_log, env=env)
-                    services.append(replica)
-                    processes.append(replica)
+                    services.append(start_replica(1))
                 deadline = start+180
                 while True:
                     assert all(p.poll() is None for p in services), "a process exited before handler readiness"
@@ -352,7 +442,12 @@ def main():
                 confirm_no_retry = None
                 if args.mixed_upload:
                     check_mixed_uploads(public, trusted, running, replica_log_path)
-                    if args.drop_upload_replica:
+                    if args.rollout_upload_replica:
+                        confirm_no_retry = check_upload_rollout(
+                            public, trusted, running, [work / "service.log", replica_log_path],
+                            args.rollout_upload_replica, start_replica,
+                        )
+                    elif args.drop_upload_replica:
                         confirm_no_retry = check_upload_disconnect(
                             public, trusted, running, [work / "service.log", replica_log_path], args.drop_upload_replica,
                         )
