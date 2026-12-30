@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
+from milestone_rollout_load import RolloutLoad
+
 
 def check_mixed_uploads(public, trusted, running, wss_log):
     replicas = {b"demo-1", b"demo-2"}
@@ -111,34 +113,44 @@ def confirm_upload_once(logs, token, target):
     assert counts[target] == 1 and counts[1-target] == 0, f"unexpected handler entry counts for upload: {counts}"
 
 
-def check_upload_rollout(public, trusted, running, logs, transport, start_replica):
+def check_upload_rollout(public, trusted, running, logs, transport, start_replica, load=None):
     target = 0 if transport == "quic" else 1
     instance = f"demo-{target+1}".encode()
     sibling = f"demo-{2-target}".encode()
     token = uuid4().hex
     payload = bytes(range(256)) * 8192
+    if load is not None:
+        load.steady("baseline", {instance, sibling})
     position_upload(public, trusted, sibling)
     retiring = running[target+1]
 
     with closing(HTTPSConnection(public, context=trusted, timeout=10)) as connection:
         tail = begin_upload(connection, payload, token, logs[target], running)
         retiring.send_signal(signal.SIGTERM)
-        # Consecutive receipts from the sibling show that the retiring
-        # replica stopped participating in the proven round-robin.
         deadline = time.monotonic() + 10
-        consecutive = 0
-        while consecutive < 3:
-            assert all(peer.poll() is None for peer in running), "a process exited while the upload was still held open"
-            assert time.monotonic() < deadline, "new uploads did not converge on the ready replica"
-            status, receipt = empty_upload(public, trusted)
-            assert status == 200, f"new upload during rollout returned HTTP {status}"
-            if receipt.split() == upload_receipt(sibling, b""):
-                consecutive += 1
-            else:
-                assert receipt.split() == upload_receipt(instance, b""), "unexpected replica receipt"
-                consecutive = 0
-            if consecutive < 3:
-                time.sleep(.05)
+        if load is None:
+            # Consecutive receipts show that the retiring replica left round-robin.
+            consecutive = 0
+            while consecutive < 3:
+                assert all(peer.poll() is None for peer in running), "a process exited while the upload was still held open"
+                assert time.monotonic() < deadline, "new uploads did not converge on the ready replica"
+                status, receipt = empty_upload(public, trusted)
+                assert status == 200, f"new upload during rollout returned HTTP {status}"
+                if receipt.split() == upload_receipt(sibling, b""):
+                    consecutive += 1
+                else:
+                    assert receipt.split() == upload_receipt(instance, b""), "unexpected replica receipt"
+                    consecutive = 0
+                if consecutive < 3:
+                    time.sleep(.05)
+        else:
+            consecutive = 0
+            hold_until = time.monotonic() + 3
+            while consecutive < 3 or time.monotonic() < hold_until:
+                assert all(peer.poll() is None for peer in running), "a process exited while the upload was still held open"
+                assert time.monotonic() < deadline, "load did not converge on the ready replica"
+                batch = load.batch("drain")
+                consecutive = consecutive + 1 if all(sample.replica == sibling for sample in batch) else 0
         assert retiring.poll() is None, "retiring replica exited before the upload completed"
 
         connection.send(tail)
@@ -158,18 +170,33 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
     while seen != {instance, sibling}:
         assert all(peer.poll() is None for peer in running), "a process exited before the replacement became ready"
         assert time.monotonic() < deadline, "the replacement never served an upload"
-        status, receipt = empty_upload(public, trusted)
-        assert status == 200, f"new upload during replacement startup returned HTTP {status}"
-        peer, *_ = receipt.split()
-        assert peer in (instance, sibling) and receipt.split() == upload_receipt(peer, b""), "invalid replacement probe receipt"
-        if peer == instance:
-            assert time.monotonic() - replacement_started >= 119, "replacement bypassed the 120s recovery barrier"
-        seen.add(peer)
-        if seen != {instance, sibling}:
-            time.sleep(.5)
+        if load is None:
+            status, receipt = empty_upload(public, trusted)
+            assert status == 200, f"new upload during replacement startup returned HTTP {status}"
+            peer, *_ = receipt.split()
+            assert peer in (instance, sibling) and receipt.split() == upload_receipt(peer, b""), "invalid replacement probe receipt"
+            if peer == instance:
+                assert time.monotonic() - replacement_started >= 119, "replacement bypassed the 120s recovery barrier"
+            seen.add(peer)
+            if seen != {instance, sibling}:
+                time.sleep(.5)
+        else:
+            for sample in load.batch("recovery"):
+                if sample.replica == instance:
+                    elapsed = sample.finished - replacement_started
+                    assert elapsed >= 119, "replacement bypassed the 120s recovery barrier"
+                    if instance not in seen:
+                        print(f"LOAD replacement_first_receipt_s={elapsed:.2f}", flush=True)
+                if sample.replica is not None:
+                    seen.add(sample.replica)
+
+    if load is not None:
+        load.steady("rejoined", {instance, sibling})
 
     def confirm_no_retry():
         confirm_upload_once(logs, token, target)
+        if load is not None:
+            load.report(logs)
         print(f"PASS {transport.upper()} rollout; original replica completed 2 MiB once, ready replica served new POSTs during drain, replacement rejoined", flush=True)
 
     return confirm_no_retry
@@ -241,7 +268,10 @@ def main():
                         help="with --mixed-upload, kill the selected replica after it consumes a POST prefix")
     upload_transition.add_argument("--rollout-upload-replica", choices=("quic", "wss"),
                                    help="with --mixed-upload, drain and replace the selected replica mid-upload")
+    parser.add_argument("--rollout-load", action="store_true", help="measure parallel tagged HTTPS uploads during rollout")
     args = parser.parse_args()
+    if args.rollout_load and not args.rollout_upload_replica:
+        parser.error("--rollout-load requires --rollout-upload-replica")
     if (args.drop_upload_replica or args.rollout_upload_replica) and not args.mixed_upload:
         parser.error("upload replica transitions require --mixed-upload")
     if args.mixed_upload and args.transport != "quic":
@@ -446,6 +476,7 @@ def main():
                         confirm_no_retry = check_upload_rollout(
                             public, trusted, running, [work / "service.log", replica_log_path],
                             args.rollout_upload_replica, start_replica,
+                            RolloutLoad.open(cleanup, public, trusted) if args.rollout_load else None,
                         )
                     elif args.drop_upload_replica:
                         confirm_no_retry = check_upload_disconnect(
