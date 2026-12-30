@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	v1 "github.com/solodyagin/outgate-sdk/protocol/v1"
+	"github.com/solodyagin/outgate-sdk/transport/wss"
 	"github.com/solodyagin/outgate/internal/registry"
 	"github.com/solodyagin/outgate/internal/servicecall"
 	"golang.org/x/net/http/httpguts"
@@ -257,39 +258,70 @@ func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route regi
 			return
 		}
 	}
-	instance := route.Session.Instance()
-	// The pinned SDK's ordinary handler only consumes the public URI.
-	if instance.PathMode == "strip" && route.Prefix != "/" {
-		deny(w, r, http.StatusServiceUnavailable)
-		return
-	}
 	if v1.ValidateHTTPRequestMetadata(r.Method, r.Host, rawURI, []v1.Header{}) != nil {
 		deny(w, r, http.StatusBadRequest)
 		return
 	}
-	ctx, stop := context.WithTimeout(r.Context(), 5*time.Second)
-	tunnel, err := h.config.Resolve(ctx, route, r.Method, rawURI)
-	admissionErr := ctx.Err()
-	stop()
+	resolve := func(ctx context.Context, decision registry.Decision) (http.RoundTripper, error) {
+		// The pinned SDK's ordinary handler only consumes the public URI.
+		if decision.Session.Instance().PathMode == "strip" && decision.Prefix != "/" {
+			return nil, servicecall.ErrNoReadyTunnel
+		}
+		admission, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		tunnel, err := h.config.Resolve(admission, decision, r.Method, rawURI)
+		if err != nil {
+			return nil, err
+		}
+		if admission.Err() != nil || h.config.Routes.CanDispatchRoute(decision, rawURI) != nil {
+			return nil, servicecall.ErrNoReadyTunnel
+		}
+		return tunnel, nil
+	}
+	reassigned := false
+	replace := func(ctx context.Context) (http.RoundTripper, error) {
+		if reassigned || websocketService != "" || route.Session.Instance().Transport != registry.WSS {
+			return nil, servicecall.ErrNoReadyTunnel
+		}
+		replacement, err := h.config.Routes.ReplaceDrainingRoute(route, rawURI)
+		if err != nil {
+			return nil, servicecall.ErrNoReadyTunnel
+		}
+		tunnel, err := resolve(ctx, replacement)
+		if err != nil {
+			return nil, err
+		}
+		reassigned, route = true, replacement
+		return tunnel, nil
+	}
+	tunnel, err := resolve(r.Context(), route)
+	if err != nil && !errors.Is(err, ErrForbidden) {
+		tunnel, err = replace(r.Context())
+	}
 	if errors.Is(err, ErrForbidden) {
 		deny(w, r, http.StatusForbidden)
 		return
 	}
-	if err != nil || admissionErr != nil || h.config.Routes.CanDispatchRoute(route, rawURI) != nil {
+	if err != nil {
 		deny(w, r, http.StatusServiceUnavailable)
 		return
+	}
+
+	setInstance := func(req *http.Request) {
+		instance := route.Session.Instance()
+		req.Header.Set("X-Tunnel-Instance", instance.InstanceID)
+		req.Header.Set("X-Tunnel-Version", instance.Version)
 	}
 	rewrite := func(pr *httputil.ProxyRequest) {
 		pr.Out.URL.Scheme, pr.Out.URL.Host = "https", pr.In.Host
 		pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 		pr.Out.Header.Set("X-Request-ID", pr.In.Header.Get("X-Request-ID"))
 		pr.Out.Header.Set("X-Forwarded-Prefix", route.Prefix)
-		pr.Out.Header.Set("X-Tunnel-Instance", instance.InstanceID)
-		pr.Out.Header.Set("X-Tunnel-Version", instance.Version)
+		setInstance(pr.Out)
 		pr.SetXForwarded()
 	}
 	modify := func(response *http.Response) error {
-		if instance.RewriteMountHeaders {
+		if route.Session.Instance().RewriteMountHeaders {
 			if err := servicecall.RewriteMountResponse(route.Prefix, rawURI, response); err != nil {
 				return err
 			}
@@ -300,7 +332,31 @@ func (h *handler) serveTunnel(w http.ResponseWriter, r *http.Request, route regi
 		serveWebSocket(w, r, tunnel, rewrite, modify)
 		return
 	}
-	proxy, err := servicecall.NewHTTPForwarder(h.config.HTTP, tunnel, rewrite, modify)
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		target, ok := tunnel.(interface {
+			RoundTripUnlessDraining(*http.Request) (*http.Response, error)
+		})
+		if !ok {
+			return tunnel.RoundTrip(req)
+		}
+		response, err := target.RoundTripUnlessDraining(req)
+		if err != wss.ErrDrainingBeforeSend {
+			return response, err
+		}
+		// Only this transport result proves that even request_start was not
+		// sent. Reuse the untouched body and reauthorize the new exact handle.
+		next, err := replace(req.Context())
+		if err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, servicecall.ErrNoReadyTunnel
+		}
+		out := req.Clone(req.Context())
+		setInstance(out)
+		return next.RoundTrip(out)
+	})
+	proxy, err := servicecall.NewHTTPForwarder(h.config.HTTP, transport, rewrite, modify)
 	if err != nil {
 		deny(w, r, http.StatusServiceUnavailable)
 		return

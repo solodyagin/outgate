@@ -98,8 +98,47 @@ func (r *Registry) CanDispatchRoute(decision Decision, rawURI string) error {
 	instance := decision.Session.info
 	s := r.services[instance.ServiceID]
 	if decision.ServiceID != instance.ServiceID || decision.Version != instance.Version ||
-		decision.RouteRevision != s.routeRevision || !decision.Session.serves(decision.Prefix) ||
-		r.state(instance.ServiceID, decision.Prefix) != Active {
+		!decision.Session.serves(decision.Prefix) {
+		return ErrRevisionConflict
+	}
+	if err := r.checkSelectedRoute(decision, path, s); err != nil {
+		return err
+	}
+	if s.config.ActivePassive != nil && choosePrimary(s.versions[instance.Version], s.config.ActivePassive, instance.Version, r.now()) != decision.Session {
+		return ErrConflict
+	}
+	return nil
+}
+
+// ReplaceDrainingRoute selects a ready replica within the original service,
+// version and route revision. The caller must know that no bytes were sent.
+func (r *Registry) ReplaceDrainingRoute(decision Decision, rawURI string) (Decision, error) {
+	path, err := v1.DecodeRoutePath(rawURI)
+	if err != nil {
+		return Decision{}, ErrInvalid
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.publicationBlocked {
+		return Decision{}, ErrPublicationUnavailable
+	}
+	old := decision.Session
+	s := r.services[decision.ServiceID]
+	if old == nil || !old.draining || s == nil || old.info.ServiceID != decision.ServiceID || old.info.Version != decision.Version {
+		return Decision{}, ErrConflict
+	}
+	if err := r.checkSelectedRoute(decision, path, s); err != nil {
+		return Decision{}, err
+	}
+	decision.Session = r.pickSession(s, decision.Version, decision.Prefix, r.now())
+	if err := r.canDispatch(decision.Session); err != nil {
+		return Decision{}, err
+	}
+	return decision, nil
+}
+
+func (r *Registry) checkSelectedRoute(decision Decision, path string, s *service) error {
+	if decision.RouteRevision != s.routeRevision || r.state(decision.ServiceID, decision.Prefix) != Active {
 		return ErrRevisionConflict
 	}
 	prefix, entry := r.longestRoute(path)
@@ -114,10 +153,7 @@ func (r *Registry) CanDispatchRoute(decision Decision, rawURI string) error {
 	if prefix != decision.Prefix {
 		return ErrRevisionConflict
 	}
-	if s.config.ActivePassive != nil && choosePrimary(s.versions[instance.Version], s.config.ActivePassive, instance.Version, r.now()) != decision.Session {
-		return ErrConflict
-	}
-	if !slices.Contains(weightedVersions(s.rollout), instance.Version) {
+	if !slices.Contains(weightedVersions(s.rollout), decision.Version) {
 		return ErrConflict
 	}
 	return nil

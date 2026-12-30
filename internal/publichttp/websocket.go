@@ -28,9 +28,9 @@ func (p *browserPolicy) allowWebSocket(r *http.Request, route registry.Decision,
 		httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "Upgrade")
 }
 
-type websocketRoundTripper func(*http.Request) (*http.Response, error)
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-func (f websocketRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func serveWebSocket(w http.ResponseWriter, r *http.Request, tunnel http.RoundTripper,
 	rewrite func(*httputil.ProxyRequest), modify func(*http.Response) error,
@@ -43,7 +43,7 @@ func serveWebSocket(w http.ResponseWriter, r *http.Request, tunnel http.RoundTri
 		return
 	}
 	proxy := httputil.ReverseProxy{
-		Transport: websocketRoundTripper(func(r *http.Request) (*http.Response, error) {
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			response, err := target.RoundTripWebSocket(r)
 			if err != nil {
 				return nil, err

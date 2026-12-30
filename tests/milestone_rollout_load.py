@@ -103,3 +103,5 @@ class RolloutLoad:
         print(f"LOAD audit requests={len(expected)} delivered={delivered} duplicates={duplicates} "
               f"receipt_mismatches={mismatches}", flush=True)
         assert duplicates == 0 and mismatches == 0, "duplicate dispatch or successful receipt without exactly one matching handler entry"
+        errors = sum(sample.outcome != "200" for sample in expected.values())
+        assert errors == 0, f"rollout returned {errors} failed requests under the configured load"

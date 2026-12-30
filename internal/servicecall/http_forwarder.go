@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// ErrNoReadyTunnel reports unavailable routing before a request was sent.
+var ErrNoReadyTunnel = errors.New("outgate: no ready tunnel for HTTP request")
+
 // NewHTTPForwarder applies the same streaming limits and deadlines as the
 // signed listener to ordinary HTTP. The caller selects a single transport
 // and validates request metadata before using the handler.
@@ -69,9 +72,15 @@ func NewHTTPForwarder(policy HTTPPolicy, transport http.RoundTripper, rewrite fu
 					w.Header().Set("Connection", "close")
 				}
 				status := state.status(ctx, http.StatusBadGateway)
-				var netTimeout interface{ Timeout() bool }
-				if status == http.StatusBadGateway && errors.As(proxyErr, &netTimeout) && netTimeout.Timeout() {
-					status = http.StatusGatewayTimeout
+				if status == http.StatusBadGateway {
+					var netTimeout interface{ Timeout() bool }
+					switch {
+					case errors.Is(proxyErr, ErrNoReadyTunnel):
+						w.Header().Set("Retry-After", "1")
+						status = http.StatusServiceUnavailable
+					case errors.As(proxyErr, &netTimeout) && netTimeout.Timeout():
+						status = http.StatusGatewayTimeout
+					}
 				}
 				_ = controller.SetWriteDeadline(time.Now().Add(policy.BodyIdleTimeout))
 				reject(w, status)

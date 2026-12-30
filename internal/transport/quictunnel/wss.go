@@ -63,6 +63,29 @@ func (s *WSSSession) RoundTrip(req *http.Request) (*http.Response, error) {
 	return s.roundTrip(req, s.mux.RoundTrip)
 }
 
+// RoundTripUnlessDraining leaves the body untouched only on a confirmed
+// pre-send drain rejection. Publish drain before letting ingress reselect.
+func (s *WSSSession) RoundTripUnlessDraining(req *http.Request) (*http.Response, error) {
+	if req == nil {
+		return nil, v1.ErrProtocol
+	}
+	if err := s.routes.CanDispatch(s.handle); err != nil {
+		if s.mux.Snapshot().Phase == sessionstate.Draining {
+			_ = s.routes.Drain(s.handle)
+			return nil, wss.ErrDrainingBeforeSend
+		}
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, quichttp.ErrQuiescing
+	}
+	response, err := s.mux.RoundTripUnlessDraining(req)
+	if err == wss.ErrDrainingBeforeSend {
+		_ = s.routes.Drain(s.handle)
+	}
+	return response, err
+}
+
 func (s *WSSSession) RoundTripWebSocket(req *http.Request) (*http.Response, error) {
 	return s.roundTrip(req, s.mux.RoundTripWebSocket)
 }
@@ -201,8 +224,16 @@ func (s *WSSSession) serve(ctx context.Context, binding Binding) {
 			_ = s.mux.ConfirmExcluded(id)
 			return
 		case <-readiness.C:
-			if s.routes.SetReady(s.handle, s.mux.Snapshot().Phase == sessionstate.Ready) != nil {
-				return
+			phase := s.mux.Snapshot().Phase
+			if phase == sessionstate.Draining {
+				if s.routes.Drain(s.handle) != nil {
+					return
+				}
+			} else if err := s.routes.SetReady(s.handle, phase == sessionstate.Ready); err != nil {
+				// A concurrent ingress can publish drain after this snapshot.
+				if !errors.Is(err, registry.ErrConflict) || s.mux.Snapshot().Phase != sessionstate.Draining {
+					return
+				}
 			}
 		case <-renew.C:
 			attempt, cancel := context.WithTimeout(ctx, binding.Renewal.Timeout)

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	v1 "github.com/solodyagin/outgate-sdk/protocol/v1"
+	"github.com/solodyagin/outgate-sdk/transport/wss"
 	"github.com/solodyagin/outgate/internal/registry"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -343,6 +345,117 @@ func TestFrontendHTTP2ResetAndGoAwayDoNotReplay(t *testing.T) {
 			}
 			if count := attempts.Load(); count != wantAttempts {
 				t.Fatalf("origin attempts = %d, want %d", count, wantAttempts)
+			}
+		})
+	}
+}
+
+type drainTestTransport struct {
+	roundTripFunc
+	beforeDrain roundTripFunc
+}
+
+func (t drainTestTransport) RoundTripUnlessDraining(r *http.Request) (*http.Response, error) {
+	return t.beforeDrain.RoundTrip(r)
+}
+
+func TestPublicPostReassignsOnlyAfterConfirmedPreSendWSSDrain(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		want int
+	}{
+		{"during admission", http.StatusNoContent},
+		{"at stream start", http.StatusNoContent},
+		{"after dispatch", http.StatusBadGateway},
+		{"revision changed", http.StatusServiceUnavailable},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			cert, roots := nativeCertificate(t)
+			routes, err := registry.New(registry.Config{
+				Services: map[string]registry.ServiceConfig{
+					"demo": {AllowedPaths: []string{"/upload"}, Rollout: registry.Rollout{Stable: "v1"}},
+				},
+			})
+			require(t, err)
+			register := func(id string, transport registry.Transport) *registry.Session {
+				t.Helper()
+				reg := v1.Register{Type: "register", ProtocolVersion: 1, Capabilities: v1.BaselineCapabilities(),
+					RequiredCapabilities: v1.BaselineCapabilities(), ServiceID: "demo", InstanceID: id, Version: "v1",
+					Paths: []string{"/upload"}, PathMode: "preserve", MaxConcurrentRequests: 4}
+				result, err := routes.RegisterAuthorized(reg, transport)
+				require(t, err)
+				_, err = routes.BindTransport(result.Session, reg, transport)
+				require(t, err)
+				require(t, routes.SetReady(result.Session, true))
+				return result.Session
+			}
+			retiring := register("demo-1", registry.WSS)
+			replacement := register("demo-2", registry.QUIC)
+			require(t, routes.ActivateAuthorized("demo", "/upload", routes.Revision()))
+			var first, second, delivered atomic.Int32
+			old := drainTestTransport{beforeDrain: func(req *http.Request) (*http.Response, error) {
+				first.Add(1)
+				require(t, routes.Drain(retiring))
+				if scenario.name == "after dispatch" {
+					_, _ = io.Copy(io.Discard, req.Body)
+					_ = req.Body.Close()
+					return nil, io.ErrUnexpectedEOF
+				}
+				if scenario.name == "revision changed" {
+					require(t, routes.RetireAuthorized("demo", "/upload", routes.Revision()))
+				}
+				return nil, wss.ErrDrainingBeforeSend
+			}}
+			handler, err := NewServer(Config{
+				Certificate: cert, CertificateUntil: cert.Leaf.NotAfter, Authorities: []string{"gateway.test"},
+				Upstream: "https://127.0.0.1:1", UpstreamRoots: roots, UpstreamRootsUntil: cert.Leaf.NotAfter,
+				FrontendCSP: "script-src 'self'; connect-src 'self'; frame-ancestors 'none'", ReadHeaderTimeout: time.Second,
+				MaxHeaderBytes: 32768, MaxHeaderFields: 100, MaxRequestLineBytes: 8192,
+				Routes: routes, Ready: func(context.Context) error { return nil },
+				Browser: &BrowserConfig{AllowedOrigins: []string{"https://gateway.test"}},
+				Resolve: func(ctx context.Context, route registry.Decision, method, uri string) (http.RoundTripper, error) {
+					if method != http.MethodPost || uri != "/upload" || route.ServiceID != "demo" || route.Version != "v1" {
+						t.Errorf("unexpected authorization inputs: %v %s %s", route, method, uri)
+					}
+					if route.Session == retiring {
+						if scenario.name == "during admission" {
+							require(t, routes.Drain(retiring))
+						}
+						return old, nil
+					}
+					if route.Session != replacement {
+						t.Error("unexpected replacement")
+					}
+					second.Add(1)
+					return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						delivered.Add(1)
+						body, err := io.ReadAll(req.Body)
+						require(t, err)
+						require(t, req.Body.Close())
+						if string(body) != "operation" || req.Header.Get("X-Tunnel-Instance") != "demo-2" {
+							t.Errorf("reassigned request: body=%q instance=%q", body, req.Header.Get("X-Tunnel-Instance"))
+						}
+						return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody}, nil
+					}), nil
+				},
+			})
+			require(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader("operation"))
+			req.Host = "gateway.test"
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set("Origin", "https://gateway.test")
+			res := httptest.NewRecorder()
+			handler.Handler.ServeHTTP(res, req)
+			wantFirst := int32(1)
+			if scenario.name == "during admission" {
+				wantFirst = 0
+			}
+			wantReplacement := int32(0)
+			if scenario.want == http.StatusNoContent {
+				wantReplacement = 1
+			}
+			if res.Code != scenario.want || first.Load() != wantFirst || second.Load() != wantReplacement || delivered.Load() != wantReplacement {
+				t.Fatalf("status=%d first=%d replacement authorization=%d delivery=%d", res.Code, first.Load(), second.Load(), delivered.Load())
 			}
 		})
 	}

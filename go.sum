@@ -24,8 +24,8 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 h1:1EYB5IzjZawrrnELUi78f9fPu57HuXjmddZPjrls/28=
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.3/go.mod h1:JXeL+ps8p7/KNMjDQk3TCwPpBy0wYklyWTfbkIzdIFU=
-github.com/solodyagin/outgate-sdk v0.0.0-20261229211120-4a49e0fe6819 h1:4FlhpgmoYYKA3OVaiiQuJMN/V35tPbS8poEPwvvRJmc=
-github.com/solodyagin/outgate-sdk v0.0.0-20261229211120-4a49e0fe6819/go.mod h1:OEFsnEnWGkol0jRKhL7fU1OI6VRUMydIEfnY32+5fBs=
+github.com/solodyagin/outgate-sdk v0.0.0-20261230190507-3f4d1ab7f927 h1:f6nTD/h7tT2aAmwiDOkSdOiajzRYz9n0i70rboJGvFw=
+github.com/solodyagin/outgate-sdk v0.0.0-20261230190507-3f4d1ab7f927/go.mod h1:OEFsnEnWGkol0jRKhL7fU1OI6VRUMydIEfnY32+5fBs=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=
