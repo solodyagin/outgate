@@ -81,7 +81,7 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 	until := time.Now().UTC().Truncate(time.Second).Add(45 * time.Minute)
 	c := MilestoneInstallation{Profile: MilestoneProfile, HTTPS: https, QUIC: quic, ServiceHTTPS: serviceHTTPS, ValidUntil: until, MinimumRevision: 4}
 	if jwt != nil {
-		c.MixedUpload = jwt.MixedUpload
+		c.MixedUpload, c.PrivateNetwork = jwt.MixedUpload, jwt.PrivateNetwork
 		c.WSS = jwt.WSS || c.MixedUpload
 		if c.MixedUpload {
 			c.MinimumRevision++
@@ -448,6 +448,9 @@ func provisionMilestone(ctx context.Context, directory, https, quic, serviceHTTP
 		}
 		if c.MixedUpload {
 			serviceConfig["mixed_upload"] = true
+		}
+		if c.PrivateNetwork {
+			serviceConfig["private_network"] = true
 		}
 		return document(filepath.Join(dir, "service.json"), serviceConfig)
 	}

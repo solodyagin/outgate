@@ -37,21 +37,22 @@ func run(args []string) error {
 		publisher := flags.String("issuer-publisher-binary", "", "built issuer publisher, enables session revocation in the protected profile")
 		browserSSE := flags.Bool("browser-sse", false, "enable protected browser SSE on /protected/events")
 		mixedUpload := flags.Bool("mixed-upload", false, "provision QUIC and WSS replicas with a bounded upload route")
+		privateNetwork := flags.Bool("private-network", false, "allow an explicit private IPv4 listener in the isolated mixed upload profile")
 		wss := flags.Bool("wss", false, "use the WSS carrier for the protected milestone")
 		browserWebSocket := flags.Bool("browser-websocket", false, "enable protected WebSocket on /protected/socket")
 		directory := flags.String("dir", "", "new private installation directory")
-		https := flags.String("https", "127.0.0.1:18443", "loopback public HTTPS")
-		quic := flags.String("quic", "127.0.0.1:17171", "loopback QUIC")
-		service := flags.String("service-https", "127.0.0.1:19443", "loopback service mTLS")
+		https := flags.String("https", "127.0.0.1:18443", "public HTTPS listener (defaults to loopback)")
+		quic := flags.String("quic", "127.0.0.1:17171", "QUIC listener (defaults to loopback)")
+		service := flags.String("service-https", "127.0.0.1:19443", "service mTLS listener (defaults to loopback)")
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *directory == "" || *artifact == "" {
 			return deployment.ErrMilestone
 		}
 		provision := deployment.ProvisionMilestone
-		if *issuer != "" || *accessKey != "" || *delegationKey != "" || *publisher != "" || *jwksURL != "" || *jwksCA != "" || *browserSSE || *browserWebSocket || *wss || *mixedUpload {
+		if *issuer != "" || *accessKey != "" || *delegationKey != "" || *publisher != "" || *jwksURL != "" || *jwksCA != "" || *browserSSE || *browserWebSocket || *wss || *mixedUpload || *privateNetwork {
 			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {
 				return deployment.ProvisionProtectedMilestone(ctx, dir, public, quic, signed, service, *caller,
 					deployment.MilestoneJWTFiles{Issuer: *issuer, AccessKey: *accessKey, DelegationKey: *delegationKey,
-						PublisherArtifact: *publisher, JWKSURL: *jwksURL, JWKSCA: *jwksCA, BrowserSSE: *browserSSE, BrowserWebSocket: *browserWebSocket, WSS: *wss, MixedUpload: *mixedUpload})
+						PublisherArtifact: *publisher, JWKSURL: *jwksURL, JWKSCA: *jwksCA, BrowserSSE: *browserSSE, BrowserWebSocket: *browserWebSocket, WSS: *wss, MixedUpload: *mixedUpload, PrivateNetwork: *privateNetwork})
 			}
 		} else if *caller != "" {
 			provision = func(ctx context.Context, dir, public, quic, signed, service string) error {

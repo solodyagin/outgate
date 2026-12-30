@@ -36,13 +36,14 @@ var ErrMilestone = errors.New("outgate: HTTP milestone unavailable")
 
 // MilestoneInstallation is a separate, deliberately bounded installation
 // contract. It does not accept or ignore settings from the full production YAML.
-// Only loopback listeners and one explicitly provisioned public route are served.
+// Demo listeners default to loopback. Mixed uploads can opt into an isolated private network.
 type MilestoneInstallation struct {
 	Profile         string        `json:"profile"`
 	HTTPS           string        `json:"https"`
 	QUIC            string        `json:"quic"`
 	WSS             bool          `json:"wss,omitempty"`
 	MixedUpload     bool          `json:"mixed_upload,omitempty"`
+	PrivateNetwork  bool          `json:"private_network,omitempty"`
 	ServiceHTTPS    string        `json:"service_https"`
 	ControlEpoch    [32]byte      `json:"control_epoch"`
 	ReplayEpoch     [32]byte      `json:"replay_epoch"`
@@ -71,16 +72,26 @@ func (c MilestoneInstallation) paths() []string {
 	return paths
 }
 
-func loopbackAddress(address string) bool {
+func milestoneAddress(address string, private bool) bool {
 	host, port, err := net.SplitHostPort(address)
 	ip := net.ParseIP(host)
 	number, portErr := strconv.ParseUint(port, 10, 16)
-	return err == nil && ip != nil && ip.IsLoopback() && portErr == nil && number > 0 && strconv.FormatUint(number, 10) == port
+	if err != nil || ip == nil || portErr != nil || number == 0 || strconv.FormatUint(number, 10) != port {
+		return false
+	}
+	if private {
+		return ip.To4() != nil && ip.IsPrivate() && ip.String() == host
+	}
+	return ip.IsLoopback()
 }
 
 func (c MilestoneInstallation) validate() error {
+	if c.PrivateNetwork && (!c.MixedUpload || hostMilestone(c.HTTPS) != hostMilestone(c.QUIC) ||
+		hostMilestone(c.HTTPS) != hostMilestone(c.ServiceHTTPS)) {
+		return ErrMilestone
+	}
 	if c.MixedUpload && (c.JWT == nil || !c.WSS) || (c.Profile != MilestoneProfile && c.Profile != mixedMilestoneProfile && c.Profile != protectedMilestoneProfile) ||
-		(c.Profile == protectedMilestoneProfile) != (c.JWT != nil) || !loopbackAddress(c.HTTPS) || !loopbackAddress(c.QUIC) || !loopbackAddress(c.ServiceHTTPS) || c.HTTPS == c.ServiceHTTPS || c.ControlEpoch == ([32]byte{}) || c.ReplayEpoch == ([32]byte{}) || c.ControlEpoch == c.ReplayEpoch || c.MinimumRevision == 0 || !time.Now().Before(c.ValidUntil) {
+		(c.Profile == protectedMilestoneProfile) != (c.JWT != nil) || !milestoneAddress(c.HTTPS, c.PrivateNetwork) || !milestoneAddress(c.QUIC, c.PrivateNetwork) || !milestoneAddress(c.ServiceHTTPS, c.PrivateNetwork) || c.HTTPS == c.ServiceHTTPS || c.ControlEpoch == ([32]byte{}) || c.ReplayEpoch == ([32]byte{}) || c.ControlEpoch == c.ReplayEpoch || c.MinimumRevision == 0 || !time.Now().Before(c.ValidUntil) {
 		return ErrMilestone
 	}
 	if c.JWT != nil {
@@ -139,6 +150,9 @@ func loadMilestone(name string) (MilestoneInstallation, string, error) {
 		if c.MixedUpload {
 			expectedFields++
 		}
+		if c.PrivateNetwork {
+			expectedFields++
+		}
 		if len(fields) != expectedFields || json.Unmarshal(fields["jwt"], &jwtFields) != nil || jwtFields["issuer"] == nil ||
 			(c.JWT.JWKSURL == "" && jwtFields["delegation_key"] == nil) || (c.JWT.JWKSURL != "" && jwtFields["jwks_url"] == nil) {
 			return c, "", ErrMilestone
@@ -194,7 +208,7 @@ func milestoneState(root string, c MilestoneInstallation) (controlstate.Config, 
 	return control, routes, replayConfig
 }
 
-// RunMilestone runs an explicitly provisioned loopback profile with durable
+// RunMilestone runs an explicitly provisioned demo profile with durable
 // grant, revocation, replay and registration providers.
 func RunMilestone(ctx context.Context, name string) (failure error) {
 	if ctx == nil {

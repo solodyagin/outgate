@@ -85,3 +85,37 @@ func TestMilestoneRejectsUnsupportedOrMissingInput(t *testing.T) {
 		}
 	}
 }
+
+func TestMilestonePrivateNetworkRequiresExplicitUniformPrivateIPv4(t *testing.T) {
+	base := MilestoneInstallation{
+		Profile: protectedMilestoneProfile, JWT: &milestoneJWT{JWKSURL: "https://issuer.example.test/jwks"},
+		WSS: true, MixedUpload: true, PrivateNetwork: true,
+		HTTPS: "10.203.0.1:18443", QUIC: "10.203.0.1:17171", ServiceHTTPS: "10.203.0.1:19443",
+		ControlEpoch: [32]byte{1}, ReplayEpoch: [32]byte{2}, MinimumRevision: 6, ValidUntil: time.Now().Add(4 * time.Minute),
+	}
+	if err := base.validate(); err != nil {
+		t.Fatalf("explicit mixed upload private network refused: %v", err)
+	}
+
+	for _, test := range []struct {
+		name string
+		edit func(*MilestoneInstallation)
+	}{
+		{"missing opt in", func(c *MilestoneInstallation) { c.PrivateNetwork = false }},
+		{"ordinary profile", func(c *MilestoneInstallation) { c.MixedUpload = false }},
+		{"unspecified bind", func(c *MilestoneInstallation) { c.HTTPS = "0.0.0.0:18443" }},
+		{"public address", func(c *MilestoneInstallation) {
+			c.HTTPS, c.QUIC, c.ServiceHTTPS = "192.0.2.1:18443", "192.0.2.1:17171", "192.0.2.1:19443"
+		}},
+		{"different interface", func(c *MilestoneInstallation) { c.QUIC = "10.203.0.2:17171" }},
+		{"zero port", func(c *MilestoneInstallation) { c.QUIC = "10.203.0.1:0" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := base
+			test.edit(&c)
+			if c.validate() == nil {
+				t.Fatal("unsafe private network configuration accepted")
+			}
+		})
+	}
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real loopback HTTPS/tunnel/SQLite acceptance with the mandatory 120s barrier.
+"""Real HTTPS/tunnel/SQLite acceptance with the mandatory 120s barrier.
 
 Uses separate gateway and template checkouts and published pins, with GOWORK=off.
 Binaries, credentials, databases and logs stay in a private temporary directory.
@@ -268,8 +268,11 @@ def main():
                         help="with --mixed-upload, kill the selected replica after it consumes a POST prefix")
     upload_transition.add_argument("--rollout-upload-replica", choices=("quic", "wss"),
                                    help="with --mixed-upload, drain and replace the selected replica mid-upload")
+    parser.add_argument("--gateway-netns", type=Path, help="isolated gateway network namespace from milestone_private_network.sh")
     parser.add_argument("--rollout-load", action="store_true", help="measure parallel tagged HTTPS uploads during rollout")
     args = parser.parse_args()
+    if args.gateway_netns is not None and not args.rollout_load:
+        parser.error("--gateway-netns requires --rollout-load")
     if args.rollout_load and not args.rollout_upload_replica:
         parser.error("--rollout-load requires --rollout-upload-replica")
     if (args.drop_upload_replica or args.rollout_upload_replica) and not args.mixed_upload:
@@ -304,12 +307,22 @@ def main():
         if args.mixed or args.protected:
             caller_bin = work / ("caller"+suffix)
             subprocess.run(["go", "build", "-o", str(caller_bin), "./tests/testdata/milestone_caller"], cwd=gateway, env=env, check=True)
-        sockets = [socket.socket() for _ in range(3)]
-        for sock in sockets:
-            sock.bind(("127.0.0.1", 0))
-        public, quic, service = ["127.0.0.1:"+str(sock.getsockname()[1]) for sock in sockets]
-        for sock in sockets:
-            sock.close()
+        gateway_command = [str(gateway_bin)]
+        if args.gateway_netns is None:
+            with ExitStack() as ports:
+                sockets = [ports.enter_context(socket.socket()) for _ in range(3)]
+                for sock in sockets:
+                    sock.bind(("127.0.0.1", 0))
+                public, quic, service = ["127.0.0.1:"+str(sock.getsockname()[1]) for sock in sockets]
+        else:
+            assert not os.path.samefile(args.gateway_netns, "/proc/self/ns/net"), "gateway must use a separate network namespace"
+            host = "10.203.0.1"
+            public, quic, service = [f"{host}:{port}" for port in (18443, 17171, 19443)]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as path:
+                path.connect((host, 17171))
+                assert path.getsockname()[0] == "10.203.0.2", "gateway route must use the private veth link"
+            gateway_command = ["nsenter", f"--net={args.gateway_netns}", "--", str(gateway_bin)]
+            print("Private network: client and replicas 10.203.0.2 -> gateway 10.203.0.1 over veth", flush=True)
         installation = work / "installation"
         provision = [str(gateway_bin), "provision-demo", "-service-binary", str(service_bin), "-dir", str(installation), "-https", public, "-quic", quic, "-service-https", service]
         if args.mixed or args.protected:
@@ -361,6 +374,8 @@ def main():
             provision += ["-wss"]
         if args.mixed_upload:
             provision += ["-mixed-upload"]
+        if args.gateway_netns is not None:
+            provision += ["-private-network"]
         if args.browser_sse:
             provision += ["-browser-sse"]
         if args.browser_websocket or websocket_drain:
@@ -412,7 +427,7 @@ def main():
             def start_pair():
                 services = []
                 start = time.monotonic()
-                services.append(subprocess.Popen([str(gateway_bin), "serve-milestone", "-config", str(installation / "gateway.json")], stdout=gateway_log, stderr=gateway_log, env=env))
+                services.append(subprocess.Popen([*gateway_command, "serve-milestone", "-config", str(installation / "gateway.json")], stdout=gateway_log, stderr=gateway_log, env=env))
                 processes.append(services[0])
                 deadline = start+10
                 while True:
