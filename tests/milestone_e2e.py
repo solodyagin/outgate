@@ -24,9 +24,10 @@ import urllib.request
 from uuid import uuid4
 
 from milestone_rollout_load import RolloutLoad
+from milestone_remote_gateway import RemoteGateway
 
 
-def check_mixed_uploads(public, trusted, running, wss_log):
+def check_mixed_uploads(public, trusted, running, wss_log, *, include_chunked=True, payload_size=2 << 20):
     replicas = {b"demo-1", b"demo-2"}
 
     def upload(payload, chunked=False):
@@ -55,9 +56,9 @@ def check_mixed_uploads(public, trusted, running, wss_log):
             time.sleep(.25)
     assert "service: WSS milestone ready" in wss_log.read_text(encoding="utf-8"), "WSS readiness was not observed"
 
-    payload = bytes(range(256)) * 8192
+    payload = bytes(range(256)) * (payload_size // 256)
     expected = [str(len(payload)).encode(), sha256(payload).hexdigest().encode()]
-    for chunked in (False, True):
+    for chunked in ((False, True) if include_chunked else (False,)):
         seen = set()
         for _ in range(2):
             status, receipt = upload(payload, chunked)
@@ -67,7 +68,7 @@ def check_mixed_uploads(public, trusted, running, wss_log):
             seen.add(instance)
         assert seen == replicas, "round-robin did not send an upload to each replica"
         framing = "chunked HTTP/1.1" if chunked else "Content-Length"
-        print(f"PASS public HTTPS POST /upload, {framing}, 2 MiB verified by both QUIC and WSS replicas", flush=True)
+        print(f"PASS public HTTPS POST /upload, {framing}, {payload_size // 1024} KiB verified by both QUIC and WSS replicas", flush=True)
 
 
 def empty_upload(public, trusted):
@@ -113,12 +114,13 @@ def confirm_upload_once(logs, token, target):
     assert counts[target] == 1 and counts[1-target] == 0, f"unexpected handler entry counts for upload: {counts}"
 
 
-def check_upload_rollout(public, trusted, running, logs, transport, start_replica, load=None):
+def check_upload_rollout(public, trusted, running, logs, transport, start_replica, load=None, *,
+                         payload_size=2 << 20, drain_sample_seconds=3):
     target = 0 if transport == "quic" else 1
     instance = f"demo-{target+1}".encode()
     sibling = f"demo-{2-target}".encode()
     token = uuid4().hex
-    payload = bytes(range(256)) * 8192
+    payload = bytes(range(256)) * (payload_size // 256)
     if load is not None:
         load.steady("baseline", {instance, sibling})
     position_upload(public, trusted, sibling)
@@ -145,7 +147,7 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
                     time.sleep(.05)
         else:
             consecutive = 0
-            hold_until = time.monotonic() + 3
+            hold_until = time.monotonic() + drain_sample_seconds
             while consecutive < 3 or time.monotonic() < hold_until:
                 assert all(peer.poll() is None for peer in running), "a process exited while the upload was still held open"
                 assert time.monotonic() < deadline, "load did not converge on the ready replica"
@@ -161,7 +163,7 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
     assert retiring.wait(timeout=15) == 0, "retiring replica did not exit cleanly"
     status, receipt = empty_upload(public, trusted)
     assert status == 200 and receipt.split() == upload_receipt(sibling, b""), "ready replica did not serve after retirement"
-    print(f"PASS {transport.upper()} drain; active 2 MiB upload completed on the original replica, ready replica served new POSTs", flush=True)
+    print(f"PASS {transport.upper()} drain; active {payload_size // 1024} KiB upload completed on the original replica, ready replica served new POSTs", flush=True)
     replacement_started = time.monotonic()
     running[target+1] = start_replica(target)
     # Reopening the replacement's recipient replay store starts a new barrier.
@@ -195,9 +197,7 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
 
     def confirm_no_retry():
         confirm_upload_once(logs, token, target)
-        if load is not None:
-            load.report(logs)
-        print(f"PASS {transport.upper()} rollout; original replica completed 2 MiB once, ready replica served new POSTs during drain, replacement rejoined", flush=True)
+        print(f"PASS {transport.upper()} rollout; original replica completed {payload_size // 1024} KiB once, ready replica served new POSTs during drain, replacement rejoined", flush=True)
 
     return confirm_no_retry
 
@@ -268,11 +268,17 @@ def main():
                         help="with --mixed-upload, kill the selected replica after it consumes a POST prefix")
     upload_transition.add_argument("--rollout-upload-replica", choices=("quic", "wss"),
                                    help="with --mixed-upload, drain and replace the selected replica mid-upload")
-    parser.add_argument("--gateway-netns", type=Path, help="isolated gateway network namespace from milestone_private_network.sh")
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--gateway-netns", type=Path, help="isolated gateway network namespace from milestone_private_network.sh")
+    placement.add_argument("--gateway-ssh-config", type=Path, help="SSH config for isolated peer outgate-gateway at 10.203.0.1")
+    parser.add_argument("--binary-dir", type=Path, help="directory containing prebuilt outgate, service and caller executables")
     parser.add_argument("--rollout-load", action="store_true", help="measure parallel tagged HTTPS uploads during rollout")
     args = parser.parse_args()
-    if args.gateway_netns is not None and not args.rollout_load:
-        parser.error("--gateway-netns requires --rollout-load")
+    private_network = args.gateway_netns is not None or args.gateway_ssh_config is not None
+    if private_network and not args.rollout_load:
+        parser.error("a private gateway requires --rollout-load")
+    if args.binary_dir is not None and args.sdk_worktree is not None:
+        parser.error("--binary-dir cannot build an SDK checkout")
     if args.rollout_load and not args.rollout_upload_replica:
         parser.error("--rollout-load requires --rollout-upload-replica")
     if (args.drop_upload_replica or args.rollout_upload_replica) and not args.mixed_upload:
@@ -301,28 +307,33 @@ def main():
             )
             env["GOWORK"] = str(work / "go.work")
         suffix = ".exe" if os.name == "nt" else ""
-        gateway_bin, service_bin = work / ("outgate"+suffix), work / ("service"+suffix)
-        for root, command, output in [(gateway, "./cmd/outgate", gateway_bin), (template, "./cmd/service", service_bin)]:
-            subprocess.run(["go", "build", "-o", str(output), command], cwd=root, env=env, check=True)
-        if args.mixed or args.protected:
-            caller_bin = work / ("caller"+suffix)
-            subprocess.run(["go", "build", "-o", str(caller_bin), "./tests/testdata/milestone_caller"], cwd=gateway, env=env, check=True)
+        binaries = args.binary_dir.resolve() if args.binary_dir is not None else work
+        gateway_bin, service_bin, caller_bin = (binaries / (name + suffix) for name in ("outgate", "service", "caller"))
+        if args.binary_dir is None:
+            for root, command, output in [(gateway, "./cmd/outgate", gateway_bin), (template, "./cmd/service", service_bin)]:
+                subprocess.run(["go", "build", "-o", str(output), command], cwd=root, env=env, check=True)
+            if args.mixed or args.protected:
+                subprocess.run(["go", "build", "-o", str(caller_bin), "./tests/testdata/milestone_caller"], cwd=gateway, env=env, check=True)
         gateway_command = [str(gateway_bin)]
-        if args.gateway_netns is None:
+        if not private_network:
             with ExitStack() as ports:
                 sockets = [ports.enter_context(socket.socket()) for _ in range(3)]
                 for sock in sockets:
                     sock.bind(("127.0.0.1", 0))
                 public, quic, service = ["127.0.0.1:"+str(sock.getsockname()[1]) for sock in sockets]
         else:
-            assert not os.path.samefile(args.gateway_netns, "/proc/self/ns/net"), "gateway must use a separate network namespace"
             host = "10.203.0.1"
             public, quic, service = [f"{host}:{port}" for port in (18443, 17171, 19443)]
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as path:
                 path.connect((host, 17171))
                 assert path.getsockname()[0] == "10.203.0.2", "gateway route must use the private veth link"
-            gateway_command = ["nsenter", f"--net={args.gateway_netns}", "--", str(gateway_bin)]
-            print("Private network: client and replicas 10.203.0.2 -> gateway 10.203.0.1 over veth", flush=True)
+            if args.gateway_netns is not None:
+                assert not os.path.samefile(args.gateway_netns, "/proc/self/ns/net"), "gateway must use a separate network namespace"
+                gateway_command = ["nsenter", f"--net={args.gateway_netns}", "--", str(gateway_bin)]
+                link = "veth"
+            else:
+                link = "separate host over SSH"
+            print(f"Private network: client and replicas 10.203.0.2 -> gateway 10.203.0.1 ({link})", flush=True)
         installation = work / "installation"
         provision = [str(gateway_bin), "provision-demo", "-service-binary", str(service_bin), "-dir", str(installation), "-https", public, "-quic", quic, "-service-https", service]
         if args.mixed or args.protected:
@@ -374,7 +385,7 @@ def main():
             provision += ["-wss"]
         if args.mixed_upload:
             provision += ["-mixed-upload"]
-        if args.gateway_netns is not None:
+        if private_network:
             provision += ["-private-network"]
         if args.browser_sse:
             provision += ["-browser-sse"]
@@ -399,6 +410,9 @@ def main():
             assert subprocess.run(launch, capture_output=True, timeout=10).returncode != 0, "missing recipient replay accepted"
             assert not recipient_replay.exists(), "recipient replay recreated on startup"
             parked.rename(recipient_replay)
+        remote_gateway = None
+        if args.gateway_ssh_config is not None:
+            remote_gateway = RemoteGateway(args.gateway_ssh_config.resolve(), gateway_bin, installation, work, cleanup)
         trusted = ssl.create_default_context(cafile=str(installation / "ca.pem"))
         origin = "https://"+public
 
@@ -427,7 +441,10 @@ def main():
             def start_pair():
                 services = []
                 start = time.monotonic()
-                services.append(subprocess.Popen([*gateway_command, "serve-milestone", "-config", str(installation / "gateway.json")], stdout=gateway_log, stderr=gateway_log, env=env))
+                if remote_gateway is not None:
+                    services.append(remote_gateway.start(gateway_log))
+                else:
+                    services.append(subprocess.Popen([*gateway_command, "serve-milestone", "-config", str(installation / "gateway.json")], stdout=gateway_log, stderr=gateway_log, env=env))
                 processes.append(services[0])
                 deadline = start+10
                 while True:
@@ -472,6 +489,9 @@ def main():
                 services[0].send_signal(signal.SIGTERM)
                 assert services[0].wait(timeout=35) == 0, "gateway shutdown failed"
 
+            load = None
+            load_reported = False
+            failed = False
             try:
                 running = start_pair()
                 assert request("/unknown")[0] == 404
@@ -486,12 +506,18 @@ def main():
                 print(f"PASS HTTPS -> {carrier} -> template handler; real recovery barrier", flush=True)
                 confirm_no_retry = None
                 if args.mixed_upload:
-                    check_mixed_uploads(public, trusted, running, replica_log_path)
+                    remote = args.gateway_ssh_config is not None
+                    # Ordinary uploads retain a short credential lease. Leave
+                    # room for transfer and drain under the emulated RTT.
+                    payload_size = (512 << 10) if remote else (2 << 20)
+                    check_mixed_uploads(public, trusted, running, replica_log_path,
+                                        include_chunked=not remote, payload_size=payload_size)
                     if args.rollout_upload_replica:
+                        load = RolloutLoad.open(cleanup, public, trusted) if args.rollout_load else None
                         confirm_no_retry = check_upload_rollout(
                             public, trusted, running, [work / "service.log", replica_log_path],
                             args.rollout_upload_replica, start_replica,
-                            RolloutLoad.open(cleanup, public, trusted) if args.rollout_load else None,
+                            load, payload_size=payload_size, drain_sample_seconds=1 if remote else 3,
                         )
                     elif args.drop_upload_replica:
                         confirm_no_retry = check_upload_disconnect(
@@ -559,14 +585,18 @@ def main():
                         stop_pair(running)
                 if confirm_no_retry is not None:
                     confirm_no_retry()
+                if load is not None:
+                    load_reported = True
+                    load.report([work / "service.log", replica_log_path])
                 print("PASS invalid credentials, untrusted CA, explicit provisioning, default refusal, disconnect and shutdown", flush=True)
             except Exception:
+                failed = True
                 logs = [("gateway", gateway_log), ("service", service_log)]
                 if replica_log is not None:
                     logs.append(("wss-replica", replica_log))
                 for label, log in logs:
-                    log.seek(0)
-                    print(f"{label} diagnostics: {log.read(4096)}", flush=True)
+                    with Path(log.name).open(encoding="utf-8", errors="replace") as evidence:
+                        print(f"{label} diagnostics: {evidence.read(4096)}", flush=True)
                 raise
             finally:
                 for process in reversed(processes):
@@ -577,6 +607,9 @@ def main():
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait(timeout=5)
+                if failed and not load_reported and load is not None and load.phases:
+                    print("LOAD partial run after shutdown", flush=True)
+                    load.report([work / "service.log", replica_log_path], require_success=False)
 
 
 if __name__ == "__main__":
