@@ -27,17 +27,18 @@ from milestone_rollout_load import RolloutLoad
 from milestone_remote_gateway import RemoteGateway
 
 
-def check_mixed_uploads(public, trusted, running, wss_log, *, include_chunked=True, payload_size=2 << 20):
+def check_mixed_uploads(public, trusted, running, logs, *, include_chunked=True, payload_size=2 << 20):
     replicas = {b"demo-1", b"demo-2"}
 
-    def upload(payload, chunked=False):
+    def upload(payload, chunked=False, token=None):
+        headers = {"X-Demo-Upload-Probe": token} if token is not None else {}
         with closing(HTTPSConnection(public, context=trusted, timeout=10)) as connection:
             if chunked:
                 view = memoryview(payload)
                 chunks = (view[offset:offset+65536] for offset in range(0, len(view), 65536))
-                connection.request("POST", "/upload", body=chunks, encode_chunked=True)
+                connection.request("POST", "/upload", body=chunks, headers=headers, encode_chunked=True)
             else:
-                connection.request("POST", "/upload", body=payload)
+                connection.request("POST", "/upload", body=payload, headers=headers)
             with connection.getresponse() as response:
                 return response.status, response.read(4096)
 
@@ -54,21 +55,31 @@ def check_mixed_uploads(public, trusted, running, wss_log, *, include_chunked=Tr
         assert time.monotonic() < deadline, "the mixed pool did not serve both replicas"
         if seen != replicas:
             time.sleep(.25)
-    assert "service: WSS milestone ready" in wss_log.read_text(encoding="utf-8"), "WSS readiness was not observed"
+    assert "service: WSS milestone ready" in logs[1].read_text(encoding="utf-8"), "WSS readiness was not observed"
 
     payload = bytes(range(256)) * (payload_size // 256)
     expected = [str(len(payload)).encode(), sha256(payload).hexdigest().encode()]
     for chunked in ((False, True) if include_chunked else (False,)):
+        framing = "chunked HTTP/1.1" if chunked else "Content-Length"
         seen = set()
-        for _ in range(2):
-            status, receipt = upload(payload, chunked)
-            assert status == 200, f"large upload returned HTTP {status}"
+        # Coverage depends on readiness between samples. Each sample is a
+        # separate POST and its token must appear on exactly one replica.
+        probes = []
+        for _ in range(8):
+            assert all(process.poll() is None for process in running), f"a process exited during {framing} coverage"
+            token = uuid4().hex
+            status, receipt = upload(payload, chunked, token)
+            assert status == 200, f"large upload with {framing} returned HTTP {status}"
             instance, *proof = receipt.split()
             assert instance in replicas and proof == expected, "upload receipt does not match the full payload"
+            probes.append((token, instance))
             seen.add(instance)
-        assert seen == replicas, "round-robin did not send an upload to each replica"
-        framing = "chunked HTTP/1.1" if chunked else "Content-Length"
-        print(f"PASS public HTTPS POST /upload, {framing}, {payload_size // 1024} KiB verified by both QUIC and WSS replicas", flush=True)
+            if seen == replicas:
+                break
+        for token, instance in probes:
+            confirm_upload_once(logs, token, 0 if instance == b"demo-1" else 1)
+        assert seen == replicas, f"missing {framing} receipts for {sorted(replicas - seen)} after {len(probes)} POSTs"
+        print(f"PASS public HTTPS POST /upload, {framing}, {payload_size // 1024} KiB verified by both QUIC and WSS replicas ({len(probes)} POSTs, one entry per POST)", flush=True)
 
 
 def empty_upload(public, trusted):
@@ -92,13 +103,28 @@ def position_upload(public, trusted, sibling):
     raise AssertionError("could not position the pool on the selected replica")
 
 
-def begin_upload(connection, payload, token, log, running):
+def send_upload_part(connection, payload, chunked):
+    if not chunked:
+        connection.send(payload)
+        return
+    view = memoryview(payload)
+    for offset in range(0, len(view), 65536):
+        chunk = view[offset:offset+65536]
+        connection.send(f"{len(chunk):x}\r\n".encode())
+        connection.send(chunk)
+        connection.send(b"\r\n")
+
+
+def begin_upload(connection, payload, token, log, running, *, chunked=False):
     prefix = 256 << 10
     connection.putrequest("POST", "/upload")
-    connection.putheader("Content-Length", str(len(payload)))
+    if chunked:
+        connection.putheader("Transfer-Encoding", "chunked")
+    else:
+        connection.putheader("Content-Length", str(len(payload)))
     connection.putheader("X-Demo-Upload-Probe", token)
     connection.endheaders()
-    connection.send(payload[:prefix])
+    send_upload_part(connection, payload[:prefix], chunked)
     checkpoint = f"demo upload {token} consumed {prefix}"
     deadline = time.monotonic() + 10
     while checkpoint not in log.read_text(encoding="utf-8"):
@@ -115,7 +141,7 @@ def confirm_upload_once(logs, token, target):
 
 
 def check_upload_rollout(public, trusted, running, logs, transport, start_replica, load=None, *,
-                         payload_size=2 << 20, drain_sample_seconds=3):
+                         payload_size=2 << 20, drain_sample_seconds=3, chunked=False):
     target = 0 if transport == "quic" else 1
     instance = f"demo-{target+1}".encode()
     sibling = f"demo-{2-target}".encode()
@@ -127,9 +153,10 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
     retiring = running[target+1]
 
     with closing(HTTPSConnection(public, context=trusted, timeout=10)) as connection:
-        tail = begin_upload(connection, payload, token, logs[target], running)
+        tail = begin_upload(connection, payload, token, logs[target], running, chunked=chunked)
         retiring.send_signal(signal.SIGTERM)
-        deadline = time.monotonic() + 10
+        started = time.monotonic()
+        deadline = started + 10
         if load is None:
             # Consecutive receipts show that the retiring replica left round-robin.
             consecutive = 0
@@ -147,7 +174,7 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
                     time.sleep(.05)
         else:
             consecutive = 0
-            hold_until = time.monotonic() + drain_sample_seconds
+            hold_until = started + drain_sample_seconds
             while consecutive < 3 or time.monotonic() < hold_until:
                 assert all(peer.poll() is None for peer in running), "a process exited while the upload was still held open"
                 assert time.monotonic() < deadline, "load did not converge on the ready replica"
@@ -155,7 +182,9 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
                 consecutive = consecutive + 1 if all(sample.replica == sibling for sample in batch) else 0
         assert retiring.poll() is None, "retiring replica exited before the upload completed"
 
-        connection.send(tail)
+        send_upload_part(connection, tail, chunked)
+        if chunked:
+            connection.send(b"0\r\n\r\n")
         with connection.getresponse() as response:
             assert response.status == 200, f"active upload during rollout returned HTTP {response.status}"
             assert response.read(4096).split() == upload_receipt(instance, payload), "active upload receipt does not match the full payload and original replica"
@@ -163,14 +192,17 @@ def check_upload_rollout(public, trusted, running, logs, transport, start_replic
     assert retiring.wait(timeout=15) == 0, "retiring replica did not exit cleanly"
     status, receipt = empty_upload(public, trusted)
     assert status == 200 and receipt.split() == upload_receipt(sibling, b""), "ready replica did not serve after retirement"
-    print(f"PASS {transport.upper()} drain; active {payload_size // 1024} KiB upload completed on the original replica, ready replica served new POSTs", flush=True)
+    confirm_upload_once(logs, token, target)
+    framing = "chunked HTTP/1.1" if chunked else "Content-Length"
+    print(f"PASS {transport.upper()} drain; active {payload_size // 1024} KiB {framing} upload completed on the original replica, ready replica served new POSTs", flush=True)
     replacement_started = time.monotonic()
     running[target+1] = start_replica(target)
     # Reopening the replacement's recipient replay store starts a new barrier.
     deadline = replacement_started + 180
     seen = set()
     while seen != {instance, sibling}:
-        assert all(peer.poll() is None for peer in running), "a process exited before the replacement became ready"
+        exits = {name: peer.poll() for name, peer in zip(("gateway", "quic", "wss"), running) if peer.poll() is not None}
+        assert not exits, f"process exited during recovery: {exits}"
         assert time.monotonic() < deadline, "the replacement never served an upload"
         if load is None:
             status, receipt = empty_upload(public, trusted)
@@ -507,21 +539,20 @@ def main():
                 confirm_no_retry = None
                 if args.mixed_upload:
                     remote = args.gateway_ssh_config is not None
-                    # Ordinary uploads retain a short credential lease. Leave
-                    # room for transfer and drain under the emulated RTT.
-                    payload_size = (512 << 10) if remote else (2 << 20)
-                    check_mixed_uploads(public, trusted, running, replica_log_path,
-                                        include_chunked=not remote, payload_size=payload_size)
+                    replica_logs = [work / "service.log", replica_log_path]
+                    check_mixed_uploads(public, trusted, running, replica_logs,
+                                        include_chunked=not remote, payload_size=(512 << 10) if remote else (2 << 20))
                     if args.rollout_upload_replica:
                         load = RolloutLoad.open(cleanup, public, trusted) if args.rollout_load else None
                         confirm_no_retry = check_upload_rollout(
-                            public, trusted, running, [work / "service.log", replica_log_path],
+                            public, trusted, running, replica_logs,
                             args.rollout_upload_replica, start_replica,
-                            load, payload_size=payload_size, drain_sample_seconds=1 if remote else 3,
+                            load, drain_sample_seconds=6 if remote else 3,
+                            chunked=remote and args.rollout_upload_replica == "quic",
                         )
                     elif args.drop_upload_replica:
                         confirm_no_retry = check_upload_disconnect(
-                            public, trusted, running, [work / "service.log", replica_log_path], args.drop_upload_replica,
+                            public, trusted, running, replica_logs, args.drop_upload_replica,
                         )
                 elif args.mixed or args.protected:
                     assert request(headers={"X-Outgate-Caller-Service": "caller"})[0] == 403, "public marker downgraded"
@@ -595,8 +626,10 @@ def main():
                 if replica_log is not None:
                     logs.append(("wss-replica", replica_log))
                 for label, log in logs:
-                    with Path(log.name).open(encoding="utf-8", errors="replace") as evidence:
-                        print(f"{label} diagnostics: {evidence.read(4096)}", flush=True)
+                    with Path(log.name).open("rb") as evidence:
+                        end = evidence.seek(0, os.SEEK_END)
+                        evidence.seek(max(0, end - 4096))
+                        print(f"{label} diagnostics: {evidence.read().decode(errors='replace')}", flush=True)
                 raise
             finally:
                 for process in reversed(processes):

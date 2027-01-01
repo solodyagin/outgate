@@ -148,6 +148,13 @@ if ! measure_rtt; then
     sleep 5
     measure_rtt
 fi
+rollout_status=0
 connect 10.203.0.2 python3 -B /lab/milestone_e2e.py --binary-dir /lab/bin \
-    --gateway-ssh-config /lab/peer-ssh.conf --mixed-upload --rollout-upload-replica "$transport" --rollout-load
-measure_rtt
+    --gateway-ssh-config /lab/peer-ssh.conf --mixed-upload --rollout-upload-replica "$transport" --rollout-load ||
+    rollout_status=$?
+rtt_status=0
+measure_rtt || rtt_status=$?
+if (( rollout_status != 0 )); then
+    exit "$rollout_status"
+fi
+exit "$rtt_status"
